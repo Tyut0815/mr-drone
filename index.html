@@ -3787,6 +3787,7 @@ function exBuildWorld() {
   const treeC = mkT(vrConiferGeo()), treeB = mkT(vrBroadGeo()); treeC.name = 'exConifers'; treeB.name = 'exBroadleaf';
   const hills = new THREE.Mesh(exHillsGeo(), new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true })); hills.name = 'exHills'; hills.frustumCulled = false;
   const sky = vrBuildSky(); sky.name = 'exSky'; sky.material.uniforms.uGround.value.setHex(0xcfe3ef);   // 地平線の下も霧と同じ色 → 地面の端が空に溶けて「終わり」が見えない
+  sky.renderOrder = -1000;   // 試験場は v1.3 と同じく空を最初に描く: 地面 (renderOrder -900, depthWrite なし) が深度を書かないので、自然用の VR_SKY_ORDER (500) だと空が地面を上から塗りつぶす
   // 補助表示: 現在の目標の輪 (地面) と 機体の真下の点 (影の点)
   const tgt = new THREE.Mesh(new THREE.RingGeometry(0.5, 0.62, 56).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffe14a, transparent: true, opacity: 0.9, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
   tgt.name = 'exTarget'; tgt.frustumCulled = false; tgt.userData.aid = true; tgt.visible = false;
