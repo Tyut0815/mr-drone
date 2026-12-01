@@ -716,6 +716,409 @@ async function natdet(ctx) {
   return finish(res);
 }
 
+// ---------------------------------------------------------------- netfail: マルチプレイの異常系 (偽の PeerJS。実通信なし)
+/** 偽の PeerJS (window.Peer)。アプリの loadPeerJS は window.Peer があれば CDN を読まない。
+ *  設定は window.__fakeCfg: { taken: [ID...] (使用中), reconnect: 'collide' | 'unreachable' | 'inflight' | 'ok', inflightMs, peerUnavailableMs }。
+ *  呼び出しの記録は window.__fakePeer = { constructed, reconnectCalls, connectCalls, instances }。 */
+function installFakePeer() {
+  window.__fakeCfg = { taken: [], reconnect: 'ok', inflightMs: 3000, peerUnavailableMs: 300 };
+  window.__fakePeer = { constructed: [], reconnectCalls: [], connectCalls: [], instances: [] };
+  class Emitter {
+    constructor() { this._h = {}; }
+    on(ev, fn) { (this._h[ev] || (this._h[ev] = [])).push(fn); return this; }
+    off(ev, fn) { const a = this._h[ev]; if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } return this; }
+    emit(ev, ...args) { for (const fn of (this._h[ev] || []).slice()) { try { fn(...args); } catch (e) { setTimeout(() => { throw e; }, 0); } } return this; }
+  }
+  class FakeConn extends Emitter {
+    constructor(peer, id, opts) {
+      super(); this.peer = id; this.label = (opts && opts.label) || ''; this.metadata = opts && opts.metadata; this.open = false; this.dataChannel = { bufferedAmount: 0 }; this.sent = 0;
+    }
+    send() { this.sent++; }
+    close() { if (this.closed) return; this.closed = true; this.open = false; }
+  }
+  class FakePeer extends Emitter {
+    constructor(id, opts) {
+      super(); this.id = id; this.options = opts; this.open = false; this.disconnected = false; this.destroyed = false; this.conns = [];
+      window.__fakePeer.constructed.push(id); window.__fakePeer.instances.push(this);
+      setTimeout(() => {
+        if (this.destroyed) return;
+        if (window.__fakeCfg.taken.includes(id)) { this.emit('error', { type: 'unavailable-id', message: `ID \`${id}\` is taken` }); this.destroy(); return; }
+        this.open = true; this.emit('open', id);
+      }, 0);
+    }
+    /** シグナリングが切れた状態にする (サーバー到達不能・回線断) */
+    _lose() { this.open = false; this.disconnected = true; this.emit('disconnected', this.id); }
+    reconnect() {
+      window.__fakePeer.reconnectCalls.push(performance.now());
+      if (this.destroyed || !this.disconnected) return;
+      const mode = window.__fakeCfg.reconnect;
+      if (mode === 'ok') { this.disconnected = false; setTimeout(() => { if (this.destroyed) return; this.open = true; this.emit('open', this.id); }, 10); return; }
+      this.disconnected = false;   // PeerJS も reconnect() で先に disconnected=false にして、サーバーへ繋ぎ直す
+      const ms = mode === 'inflight' ? window.__fakeCfg.inflightMs : 10;
+      setTimeout(() => {
+        if (this.destroyed) return;
+        this.disconnected = true; this.open = false;
+        if (mode === 'collide') this.emit('error', { type: 'unavailable-id', message: `ID \`${this.id}\` is taken` });
+        else this.emit('error', { type: 'network', message: 'Lost connection to server.' });
+        this.emit('disconnected', this.id);
+      }, ms);
+    }
+    disconnect() { if (this.disconnected) return; this.disconnected = true; this.open = false; this.emit('disconnected', this.id); }
+    destroy() { if (this.destroyed) return; this.destroyed = true; this.open = false; this.disconnected = true; for (const c of this.conns) c.close(); this.emit('disconnected', this.id); this.emit('close'); }
+    connect(peerId, opts) {
+      window.__fakePeer.connectCalls.push({ t: performance.now(), open: this.open, disconnected: this.disconnected, peerId });
+      const c = new FakeConn(this, peerId, opts); this.conns.push(c);
+      const ms = window.__fakeCfg.peerUnavailableMs;
+      if (ms > 0) setTimeout(() => { if (!this.destroyed && !c.closed) this.emit('error', { type: 'peer-unavailable', message: `Could not connect to peer ${peerId}` }); }, ms);   // 居ないスロット: サーバーの EXPIRE 相当
+      return c;
+    }
+  }
+  window.Peer = FakePeer;
+}
+
+async function openNetApp(ctx) {
+  const q = await newQaPage(ctx.browser, ctx.injectPath, ctx.track);
+  await q.page.addInitScript(installFakePeer);
+  await q.page.goto(`${ctx.baseUrl}/index.html?debug`, { waitUntil: 'load' });
+  await q.page.waitForFunction(() => !!document.querySelector('#modeGrid .mode') && !!window.__drone, null, { timeout: 30000 });
+  return q;
+}
+/** 観戦者として参加 (XR不要)。net.ready & status=ready まで待つ */
+async function netJoinReady(page, cfg) {
+  // 本物の観戦開始経路 (startSpectator: spec.on = true → netJoin)。netFail の自動再参加は spec.on の間だけ働く
+  await page.evaluate((c) => { Object.assign(window.__fakeCfg, c || {}); window.__drone.startSpectator('qa-room'); }, cfg);
+  await page.waitForFunction(() => { const n = window.__drone.netStatus(); return n.ready && n.status === 'ready'; }, null, { polling: 50, timeout: 10000 });
+}
+const fakeState = (page) => page.evaluate(() => {
+  const f = window.__fakePeer, n = window.__drone.netStatus(), p = window.__drone.net.peer;
+  return { constructed: f.constructed.slice(), reconnects: f.reconnectCalls.map((t) => Math.round(t)), connects: f.connectCalls.map((c) => ({ ...c, t: Math.round(c.t) })), status: n.status, ready: n.ready, slot: n.slot, on: n.on,
+    peerId: p ? p.id : null, peerIsFake: p ? window.__fakePeer.instances.includes(p) : null, peerDisc: p ? p.disconnected : null, peerOpen: p ? p.open : null, now: Math.round(performance.now()) };
+});
+
+async function netfail(ctx) {
+  const res = newResult();
+  const sub = (name, fn) => withPage(ctx, res, openNetApp, async (q) => { try { await fn(q); } catch (e) { res.failures.push(`${name}: 例外 ${firstLine(e)}`); } }, {});
+
+  // (a) 再接続でスロットの衝突 (その間に同じIDを他人が取った): PeerJS は error(unavailable-id) → disconnected を出す。そのIDは諦めて新しい Peer で入り直すべき
+  await sub('(a)', async ({ page }) => {
+    await netJoinReady(page, { reconnect: 'collide' });
+    const id0 = await page.evaluate(() => window.__fakePeer.constructed[0]);
+    // シグナリング断。その間に同じIDは他人が取った (入り直す時は同じIDが使用中)
+    await page.evaluate(() => { window.__fakeCfg.taken.push(window.__fakePeer.instances[0].id); window.__fakePeer.instances[0]._lose(); });
+    const t0 = Date.now();
+    await page.waitForFunction(() => window.__fakePeer.constructed.length >= 2, null, { polling: 100, timeout: 10000 }).catch(() => {});
+    await page.waitForFunction(() => { const n = window.__drone.netStatus(); return window.__fakePeer.constructed.length >= 2 && n.ready && n.status === 'ready'; }, null, { polling: 100, timeout: Math.max(500, 10500 - (Date.now() - t0)) }).catch(() => {});
+    const st = await fakeState(page);
+    res.metrics.a_constructed = st.constructed.length; res.metrics.a_reconnects = st.reconnects.length; res.metrics.a_status = st.status; res.metrics.a_ready = st.ready;
+    res.notes.push(`(a) 最初のID ${id0} / 構築した Peer: ${st.constructed.join(', ')} / reconnect() ${st.reconnects.length}回 / status=${st.status} ready=${st.ready}`);
+    if (st.constructed.length < 2) res.failures.push(`(a) ID衝突後に新しい Peer を作って入り直さない (10秒で構築 ${st.constructed.length}個・reconnect() ${st.reconnects.length}回・status=${st.status} ready=${st.ready}): 同じ Peer に reconnect() を繰り返すだけで 'reconnecting' のまま`);
+    else if (!(st.ready && st.status === 'ready')) res.failures.push(`(a) 新しい Peer は作ったが入り直せていない (status=${st.status} ready=${st.ready})`);
+    else if (st.status === 'reconnecting') res.failures.push('(a) status が reconnecting のまま');
+  });
+
+  // (b) 再接続の指数バックオフ: サーバー到達不能。式は index.html netTickBody: reconnectN++ → 次は now + min(1000*2^n, 15000) ms (= 2,4,8,15,15…秒)
+  //     最初の1回は 'disconnected' ハンドラの reconnectAt=now+500ms。20秒間の期待回数 = 約4 (t≈0.6, 2.8, 6.8, 14.8 秒)
+  await sub('(b)', async ({ page }) => {
+    await netJoinReady(page, { reconnect: 'unreachable', peerUnavailableMs: 0 });
+    await page.evaluate(() => window.__fakePeer.instances[0]._lose());
+    await sleep(20000);
+    const st = await fakeState(page);
+    const exp = [0.6, 2.8, 6.8, 14.8].filter((t) => t <= 20).length;   // 4
+    res.metrics.b_reconnectCalls = st.reconnects.length; res.metrics.b_expected = exp; res.metrics.b_status = st.status;
+    res.notes.push(`(b) 20秒間の reconnect() = ${st.reconnects.length}回 (指数バックオフの期待値 約${exp}回, 許容 ${exp * 2}回以下) / status=${st.status} / 呼び出し間隔(ms): ${st.reconnects.slice(1).map((t, i) => t - st.reconnects[i]).slice(0, 12).join(',')}${st.reconnects.length > 13 ? ',…' : ''}`);
+    if (st.reconnects.length > exp * 2) res.failures.push(`(b) 再接続のバックオフが効いていない: 20秒間で reconnect() ${st.reconnects.length}回 (期待 約${exp}回, 上限 ${exp * 2}回): 'disconnected' のたびに reconnectAt が now+500ms に戻る`);
+    if (st.reconnects.length === 0) res.failures.push('(b) reconnect() が一度も呼ばれない (テスト不成立)');
+  });
+
+  // (c) シグナリングが open でない間 (reconnect 中: disconnected=false, open=false) は connect() を呼ばない。open に戻ったら相手探しが再開する
+  await sub('(c)', async ({ page }) => {
+    await netJoinReady(page, { reconnect: 'inflight', inflightMs: 3000, peerUnavailableMs: 300 });
+    await sleep(1500);   // 参加直後の相手探しを一巡させる
+    await page.evaluate(() => { window.__fakePeer.instances[0]._lose(); window.__qaRescan = setInterval(() => { try { window.__drone.netRescan(); } catch (e) { /* ignore */ } }, 400); });   // 切れている間も相手探しの要求 (netRescan) を出し続ける
+    await sleep(8000);
+    const st1 = await fakeState(page);
+    const cut = st1.connects.length;
+    const bad = st1.connects.filter((c) => c.open === false);
+    res.metrics.c_connectCalls = cut; res.metrics.c_connectWhileNotOpen = bad.length; res.metrics.c_reconnects = st1.reconnects.length;
+    res.notes.push(`(c) 切断〜再接続中 8秒: connect() 計 ${cut}回 (うちシグナリング未 open 中 ${bad.length}回) / reconnect() ${st1.reconnects.length}回`);
+    if (!st1.reconnects.length) res.failures.push('(c) reconnect() が一度も呼ばれない (テスト不成立)');
+    if (bad.length) res.failures.push(`(c) シグナリングが open でない (reconnect 中) のに connect() を ${bad.length}回呼んだ (disconnected=${bad[0].disconnected}, open=${bad[0].open})`);
+    // 回復: 再接続が成功 (open) したら connect() が再開する
+    const n0 = st1.connects.length;
+    await page.evaluate(() => { window.__fakeCfg.reconnect = 'ok'; });
+    const back = await page.waitForFunction((n) => { const p = window.__drone.net.peer; return p && p.open && window.__fakePeer.connectCalls.length > n; }, n0, { polling: 100, timeout: 12000 }).then(() => true, () => false);
+    const st2 = await fakeState(page);
+    await page.evaluate(() => clearInterval(window.__qaRescan));
+    const after = st2.connects.slice(n0);
+    res.notes.push(`(c) open に戻した後: status=${st2.status} 追加の connect() ${after.length}回 (うち open=false ${after.filter((c) => !c.open).length})`);
+    if (!back) res.failures.push(`(c) シグナリングが open に戻っても相手探し (connect()) が再開しない (status=${st2.status})`);
+    if (after.some((c) => !c.open)) res.failures.push('(c) 回復後にも open でない時の connect() がある');
+  });
+  return finish(res);
+}
+
+// ---------------------------------------------------------------- overlay: 試験場の床の透明な重ね物の描く順
+/** three r170 の透明パス: groupOrder → renderOrder → z (奥から手前)。groupOrder は直近の Group 祖先の renderOrder。ここでは (groupOrder, renderOrder) を比べる */
+async function overlayRead(page) {
+  return page.evaluate(() => {
+    const d = window.__drone, T = d.THREE, found = {};
+    d.scene.updateMatrixWorld(true);
+    d.scene.traverse((o) => {
+      if (!o.name) return;
+      if (/^(ex|mrx)(Target|ShadowDot|ZonePen|ZoneFail|Casing|Outline|Paint|Labels)$/.test(o.name)) {
+        let g = 0, p = o.parent; while (p) { if (p.isGroup) { g = p.renderOrder; break; } p = p.parent; }
+        const m = Array.isArray(o.material) ? o.material[0] : o.material;
+        found[o.name] = { ro: o.renderOrder, g, transparent: !!(m && m.transparent), depthWrite: m ? m.depthWrite : null, depthTest: m ? m.depthTest : null, visible: o.visible };
+      }
+    });
+    // 機体の影 (ブロブ): __drone.shadow 相当 (index.html の shadow) — 名前が無いので、公開されていれば参照する
+    const sh = d.shadow || null;
+    const shadow = sh ? { ro: sh.renderOrder, visible: sh.visible, transparent: !!(sh.material && sh.material.transparent) } : null;
+    return { found, shadow, world: d.world.id };
+  });
+}
+function overlayJudge(res, tag, r, pairs) {
+  const F = r.found;
+  for (const [hi, lows] of pairs) {
+    for (const lo of lows) {
+      const a = F[hi], b = F[lo];
+      if (!a || !b) { res.failures.push(`${tag}: ${!a ? hi : lo} がシーンに無い (テスト不成立)`); continue; }
+      const ka = [a.g, a.ro], kb = [b.g, b.ro];
+      const later = ka[0] !== kb[0] ? ka[0] > kb[0] : ka[1] > kb[1];   // hi が lo より「後」に描かれるか
+      const tie = ka[0] === kb[0] && ka[1] === kb[1];
+      const line = `${tag}: ${hi}(group=${a.g},renderOrder=${a.ro}) は ${lo}(group=${b.g},renderOrder=${b.ro}) より${later ? '後 (OK)' : tie ? '同順位 (奥行き順になり不定)' : '前 (NG)'}に描かれる`;
+      res.notes.push(line);
+      if (!later) res.failures.push(`${line}: 本来 ${lo} < ${hi} の順に重ねるべき`);
+    }
+  }
+}
+async function overlay(ctx) {
+  const res = newResult();
+  // 層: 区画の塗り < 線の縁取り < 線 < 床の文字 < 外枠 < 補助 (目標の輪・影の点)
+  for (const [mode, world, pairs] of [
+    ['exam', 2, [['exTarget', ['exZonePen', 'exZoneFail']], ['exShadowDot', ['exZonePen', 'exZoneFail']]]],
+    ['mrexam', 3, [['mrxCasing', ['mrxZonePen', 'mrxZoneFail']], ['mrxOutline', ['mrxCasing', 'mrxZonePen', 'mrxZoneFail']], ['mrxTarget', ['mrxZonePen', 'mrxZoneFail', 'mrxCasing', 'mrxOutline']], ['mrxShadowDot', ['mrxZonePen', 'mrxZoneFail', 'mrxCasing', 'mrxOutline']]]],
+  ]) {
+    await withPage(ctx, res, openApp, async ({ page }) => {
+      await startViaUi(page, mode);
+      await waitReady(page, world).catch((e) => { throw new Error(`ワールド ${world} に入れない: ${firstLine(e)}`); });
+      await waitFrames(page, 20);
+      const r = await overlayRead(page);
+      res.metrics[`${mode}_orders`] = Object.entries(r.found).map(([k, v]) => `${k}=${v.g}/${v.ro}`).join(' ');
+      overlayJudge(res, `${MODES[mode].label}`, r, pairs);
+      if (r.shadow) {
+        const zones = ['exZonePen', 'exZoneFail', 'mrxZonePen', 'mrxZoneFail'].map((k) => r.found[k]).filter(Boolean);
+        const notAfter = zones.filter((z) => !(r.shadow.ro > z.ro));
+        res.notes.push(`注 (${MODES[mode].label}) 機体のブロブ影 (__drone.shadow): renderOrder=${r.shadow.ro} 表示=${r.shadow.visible} 透明=${r.shadow.transparent} / 区画の塗り ${zones.map((z) => z.ro).join(',')}${notAfter.length ? ' → 区画の塗りより後ではない (同順位は奥行き順、前なら塗りの下に隠れる)' : ''}`);
+      } else res.notes.push(`注 (${MODES[mode].label}) __drone.shadow が公開されていない`);
+    });
+  }
+  return finish(res);
+}
+
+// ---------------------------------------------------------------- 共通 (v1.6 回帰): ボタン・ワールド切替・非同期の起動
+const pressBtn = async (page, hand, id) => { await page.evaluate(([h, i]) => window.__xrdev.controllers[h].updateButtonValue(i, 1), [hand, id]); await waitFrames(page, 4); await page.evaluate(([h, i]) => window.__xrdev.controllers[h].updateButtonValue(i, 0), [hand, id]); await waitFrames(page, 4); };
+async function switchWorld(page, id, timeout = 60000) {
+  const ok = await page.evaluate((w) => window.__drone.vrRequestWorld(w), id);
+  if (!ok) throw new Error(`vrRequestWorld(${id}) が受け付けられない`);
+  await page.waitForFunction((w) => { const d = window.__drone; return d.world.id === w && d.fade.phase === 0; }, id, { polling: 100, timeout });
+}
+const trapRejections = (page) => page.evaluate(() => { window.__unh = []; window.addEventListener('unhandledrejection', (e) => window.__unh.push(String(e.reason && e.reason.message || e.reason).slice(0, 120))); });
+
+// ---------------------------------------------------------------- xrvis: XRセッションの可視状態 (システムメニュー = visible-blurred / ヘッドセットを外す = hidden)
+async function xrvis(ctx) {
+  const res = newResult();
+  const setVis = (page, v) => page.evaluate((x) => window.__xrdev.updateVisibilityState(x), v);
+  const sessVis = (page) => page.evaluate(() => window.__qaSession && window.__qaSession.visibilityState);
+  // (a) 手動モードで着陸中に visible-blurred: モード・状態・シミュレーション時間が変わらない
+  await withPage(ctx, res, openApp, async ({ page }) => {
+    await startViaUi(page, 'mr'); await waitReady(page, 0); await waitFrames(page, 20);
+    const st = () => page.evaluate(() => { const d = window.__drone; return { mode: d.sim.mode, state: d.sim.state, t: d.sim.t, y: d.pos.y }; });
+    const s0 = await st();
+    if (s0.mode !== 1) { await pressBtn(page, 'right', 'a-button'); }
+    const s1 = await st();
+    res.notes.push(`(a) 開始: mode ${s0.mode} → A後 ${s1.mode} state=${s1.state}`);
+    if (s1.mode !== 1 || s1.state !== 0) { res.failures.push(`(a) テスト不成立: 手動・着陸中にできない (mode=${s1.mode} state=${s1.state})`); return; }
+    await setVis(page, 'visible-blurred');
+    const applied = await page.waitForFunction(() => window.__qaSession.visibilityState === 'visible-blurred', null, { polling: 50, timeout: 5000 }).then(() => true, () => false);
+    if (!applied) { res.failures.push('(a) テスト不成立: visible-blurred がセッションに反映されない (iwer がフレームを出さない?)'); return; }
+    const f0 = await page.evaluate(() => window.__qaPerf.frames), sA = await st();
+    await sleep(6000);
+    const f1 = await page.evaluate(() => window.__qaPerf.frames), sB = await st();
+    res.metrics.a_framesWhileBlurred = f1 - f0; res.metrics.a_simTAdvance = round(sB.t - sA.t, 4);
+    res.notes.push(`(a) visible-blurred の6秒間: XRフレーム ${f1 - f0} / sim.t +${(sB.t - sA.t).toFixed(3)}s / mode=${sB.mode} state=${sB.state}`);
+    if (f1 - f0 < 3) res.notes.push('(a) 注: blurred 中の XRフレームがほとんど来ない (iwer が間引く)。判定は弱い');
+    if (sB.mode !== 1) res.failures.push(`(a) visible-blurred 中にモードが変わった (手動 → ${sB.mode})`);
+    if (sB.state !== 0) res.failures.push(`(a) visible-blurred 中に状態が変わった (着陸 → ${sB.state}): 自動離陸した`);
+    if (sB.t - sA.t > 0.1) res.failures.push(`(a) visible-blurred 中もシミュレーションが進んだ (sim.t +${(sB.t - sA.t).toFixed(2)}s / ${f1 - f0}フレーム): 停止していない`);
+    await setVis(page, 'visible');
+    await page.waitForFunction(() => window.__qaSession.visibilityState === 'visible', null, { polling: 50, timeout: 5000 }).catch(() => {});
+    await waitFrames(page, 30);
+    const sC = await st();
+    res.notes.push(`(a) visible に戻した後: mode=${sC.mode} state=${sC.state} sim.t +${(sC.t - sB.t).toFixed(2)}s`);
+    if (sC.mode !== 1) res.failures.push(`(a) visible に戻ったらモードが変わった (手動 → ${sC.mode})`);
+    if (sC.state !== 0) res.failures.push(`(a) visible に戻ったら状態が変わった (着陸 → ${sC.state}): ボタンの誤発火・自動離陸`);
+    if (!(sC.t > sB.t)) res.failures.push('(a) visible に戻ってもシミュレーションが再開しない');
+  });
+  // (b) hidden で音が止まり (suspended)、visible で戻る (running)
+  await withPage(ctx, res, openApp, async ({ page }) => {
+    await trapRejections(page);
+    await startViaUi(page, 'mr'); await waitReady(page, 0); await waitFrames(page, 20);
+    const as = () => page.evaluate(() => (window.__drone.audio.ctx ? window.__drone.audio.ctx.state : 'none'));
+    const a0 = await as();
+    res.notes.push(`(b) 開始直後の audio.ctx.state=${a0}`);
+    if (a0 === 'none') { res.failures.push('(b) テスト不成立: audio.ctx が無い'); return; }
+    if (a0 !== 'running') await page.waitForFunction(() => window.__drone.audio.ctx.state === 'running', null, { polling: 100, timeout: 3000 }).catch(() => {});
+    const a1 = await as();
+    await setVis(page, 'hidden');
+    const applied = await page.waitForFunction(() => window.__qaSession.visibilityState === 'hidden', null, { polling: 50, timeout: 5000 }).then(() => true, () => false);
+    await sleep(1000);
+    const a2 = await as();
+    res.notes.push(`(b) hidden 反映=${applied} → 1秒後 audio.ctx.state=${a2} (直前 ${a1})`);
+    if (!applied) res.failures.push('(b) テスト不成立: hidden がセッションに反映されない');
+    else if (a2 !== 'suspended') res.failures.push(`(b) hidden にしても audio.ctx.state=${a2} (期待 suspended)`);
+    await setVis(page, 'visible');
+    const back = await page.waitForFunction(() => window.__drone.audio.ctx.state === 'running', null, { polling: 100, timeout: 1500 }).then(() => true, () => false);
+    const a3 = await as();
+    res.notes.push(`(b) visible に戻して audio.ctx.state=${a3}`);
+    if (!back && applied) res.failures.push(`(b) visible に戻しても 1秒以内に running にならない (${a3})`);
+    const unh = await page.evaluate(() => window.__unh);
+    if (unh.length) res.failures.push(`(b) unhandledrejection ${unh.length}件: ${unh[0]}`);
+  });
+  return finish(res);
+}
+
+// ---------------------------------------------------------------- onepass: 透明+両面の2パス描画 (毎描画 material.needsUpdate=true → プログラムの再解決)
+const SCAN_TWO_PASS = () => {
+  const d = window.__drone, T = d.THREE, out = [];
+  d.scene.updateMatrixWorld(true);
+  const vis = (o) => { for (let p = o; p; p = p.parent) if (!p.visible) return false; return true; };
+  d.scene.traverse((o) => {
+    if (!(o.isMesh || o.isLine || o.isPoints || o.isSprite) || !vis(o)) return;
+    for (const m of (Array.isArray(o.material) ? o.material : [o.material])) {
+      if (m && m.transparent && m.side === T.DoubleSide && !m.forceSinglePass) out.push(`${o.name || o.type}${o.parent && o.parent.name ? '@' + o.parent.name : ''}(${m.type}${m.name ? ':' + m.name : ''})`);
+    }
+  });
+  return out;
+};
+async function onepass(ctx) {
+  const res = newResult();
+  const scanIn = async (page, tag) => {
+    const list = await page.evaluate(SCAN_TWO_PASS);
+    const uniq = [...new Set(list)];
+    res.metrics[`${tag}_twoPassMeshes`] = list.length;
+    res.notes.push(`${tag}: 透明+両面+forceSinglePass 無し の表示中メッシュ ${list.length}個${uniq.length ? ': ' + uniq.slice(0, 12).join(', ') + (uniq.length > 12 ? ' …' : '') : ''}`);
+    if (list.length) res.failures.push(`${tag}: 透明+両面で forceSinglePass が無い表示中のメッシュ ${list.length}個 (毎描画 2パス + needsUpdate): ${uniq.slice(0, 8).join(', ')}`);
+  };
+  await withPage(ctx, res, openApp, async ({ page }) => {
+    await startViaUi(page, 'mr'); await waitReady(page, 0); await waitFrames(page, 30);
+    await scanIn(page, 'MR(着陸中)');
+    await pressBtn(page, 'right', 'b-button');
+    await page.waitForFunction(() => window.__drone.sim.state === 2, null, { polling: 100, timeout: 90000 }).catch(() => {});
+    await waitFrames(page, 30);   // 暖機 (材質のコンパイル)
+    await page.evaluate(() => {
+      const proto = window.__drone.THREE.Material.prototype, desc = Object.getOwnPropertyDescriptor(proto, 'needsUpdate');
+      window.__nu = { n: 0, by: {} };
+      Object.defineProperty(proto, 'needsUpdate', { configurable: true, enumerable: desc.enumerable, get: desc.get, set(v) { if (v === true) { window.__nu.n++; const k = this.type + (this.name ? ':' + this.name : '') + (this.side === 2 ? '/double' : '') + (this.transparent ? '/transp' : ''); window.__nu.by[k] = (window.__nu.by[k] || 0) + 1; } return desc.set.call(this, v); } });
+    });
+    const f0 = await page.evaluate(() => window.__qaPerf.frames);
+    await waitFrames(page, 120);
+    const r = await page.evaluate(() => ({ n: window.__nu.n, by: window.__nu.by, f: window.__qaPerf.frames, state: window.__drone.sim.state }));
+    const per = r.n / Math.max(1, r.f - f0);
+    res.metrics.needsUpdateBumps = r.n; res.metrics.needsUpdatePerFrame = round(per, 3);
+    const top = Object.entries(r.by).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, v]) => `${k}×${v}`).join(', ');
+    res.notes.push(`MR飛行 ${r.f - f0}フレーム (state=${r.state}): material.needsUpdate=true ${r.n}回 (${per.toFixed(2)}/フレーム) ${top}`);
+    if (r.state !== 2) res.notes.push('注: 計測中に飛行状態でなかった');
+    if (per > 0.5) res.failures.push(`MR飛行中に material.needsUpdate=true が毎フレーム ${per.toFixed(2)}回 (${r.n}回/${r.f - f0}フレーム): ${top}`);
+    await scanIn(page, 'MR(飛行中)');
+  });
+  for (const [mode, w, label] of [['nature', 1, '自然VR'], ['exam', 2, '試験場VR']]) {
+    await withPage(ctx, res, openApp, async ({ page }) => {
+      await startViaUi(page, mode); await waitReady(page, w); await waitFrames(page, 40);
+      await scanIn(page, label);
+    });
+  }
+  return finish(res);
+}
+
+// ---------------------------------------------------------------- natfx: 自然の見た目の更新 (natFrameBody) が止まっても写真素材の GPU 転送 (vrPhotoPump) は止めない
+/** assets/ の取得を ms 遅らせる (指定 pattern のファイルだけ。省略で全部) */
+async function delayAssets(page, ms, re) {
+  await page.route(/\/assets\//, async (rt) => {
+    if (re && !re.test(rt.request().url())) return rt.continue();
+    await sleep(ms); try { await rt.continue(); } catch (e) { /* ページが閉じた */ }
+  });
+}
+async function openDelayed(ctx, ms, re) {
+  const q = await newQaPage(ctx.browser, ctx.injectPath, ctx.track);
+  await delayAssets(q.page, ms, re);
+  await q.page.goto(`${ctx.baseUrl}/index.html?debug`, { waitUntil: 'load' });
+  await q.page.waitForFunction(() => !!document.querySelector('#modeGrid .mode') && !!window.__drone, null, { timeout: 30000 });
+  return q;
+}
+async function natfx(ctx) {
+  const res = newResult();
+  await withPage(ctx, res, (c) => openDelayed(c, 9000), async ({ page }) => {
+    await startViaUi(page, 'mr'); await waitReady(page, 0); await waitFrames(page, 20);
+    await switchWorld(page, 1, 90000);
+    const pre = await page.evaluate(() => { const d = window.__drone; d.nat.fxOff = true; d.nat.fxErr = 'qa: 想定の例外'; return { q: d.vrPhoto.queue.length, line: d.vrPhotoLine(), mask: d.vrPhotoMask(), ok: { ...d.vrPhoto.ok } }; });
+    res.notes.push(`自然に入った直後 (fxOff=true にした): 転送待ち ${pre.q} / ${pre.line} / mask=${pre.mask}`);
+    if (pre.mask === 15) res.notes.push('注: 既に写真が全部適用済み (素材の遅延が効いていない) — テストは弱い');
+    const ok = await page.waitForFunction(() => { const l = window.__drone.vrPhotoLine(); return window.__drone.vrPhotoMask() === 15 && !/…|✗|×/.test(l); }, null, { polling: 200, timeout: 30000 }).then(() => true, () => false);
+    const post = await page.evaluate(() => { const d = window.__drone; return { q: d.vrPhoto.queue.length, line: d.vrPhotoLine(), mask: d.vrPhotoMask(), fxOff: d.nat.fxOff, failed: { ...d.vrPhoto.failed } }; });
+    res.metrics.natfx_photoLine = post.line; res.metrics.natfx_queueLeft = post.q;
+    res.notes.push(`fxOff 中の写真: ${post.line} / mask=${post.mask} / 転送待ち残り ${post.q} / fxOff=${post.fxOff}`);
+    if (!ok) res.failures.push(`natFrame の見た目の更新が止まる (nat.fxOff=true) と写真素材の GPU 転送も止まる: 30秒後も ${post.line} (mask=${post.mask}, 転送待ち ${post.q})`);
+    // 再入場で fxOff が戻るか
+    await switchWorld(page, 0, 60000);
+    const mid = await page.evaluate(() => window.__drone.nat.fxOff);
+    await switchWorld(page, 1, 60000);
+    const re = await page.evaluate(() => ({ fxOff: window.__drone.nat.fxOff, err: window.__drone.nat.fxErr }));
+    res.notes.push(`自然を出て (fxOff=${mid}) 再入場: fxOff=${re.fxOff} fxErr=${JSON.stringify(re.err)}`);
+    if (re.fxOff) res.failures.push('natEnter (自然への再入場) で nat.fxOff が false に戻らない: 一度の例外で以後ずっと見た目の更新が止まる');
+  }, { allowBlocked: false });
+  return finish(res);
+}
+
+// ---------------------------------------------------------------- natenter: 自然への初回入場で、低ポリの木・雲・グラデーションの空が見えない
+async function natenterRun(ctx, res, tag, open) {
+  await withPage(ctx, res, open, async ({ page }) => {
+    await startViaUi(page, 'mr'); await waitReady(page, 0); await waitFrames(page, 30);
+    await page.evaluate(() => {
+      window.__rec = [];
+      window.__qaAfterXrFrame = () => { const d = window.__drone; window.__rec.push({ t: performance.now(), w: d.world.id, a: d.fade.a, ph: d.fade.phase, m: d.vrPhotoMask(), ok: d.vrw.ph ? 1 : 0 }); };
+    });
+    const t0 = await page.evaluate(() => { window.__rec.length = 0; const t = performance.now(); window.__drone.vrRequestWorld(1); return t; });
+    const done = await page.waitForFunction(() => { const d = window.__drone; return d.world.id === 1 && d.fade.phase === 0; }, null, { polling: 100, timeout: 60000 }).then(() => true, () => false);
+    await waitFrames(page, 5);
+    const rec = await page.evaluate(() => window.__rec);
+    const iBlack = rec.findIndex((r) => r.a >= 1);
+    const iShow = rec.findIndex((r) => r.w === 1 && r.a < 1);
+    if (!done || iBlack < 0 || iShow < 0) { res.failures.push(`${tag}: テスト不成立 (done=${done} 暗転=${iBlack} 明転=${iShow} / ${rec.length}フレーム)`); return; }
+    const black = rec[iShow].t - rec[iBlack].t, show = rec[iShow];
+    const maskAt = show.m;
+    res.metrics[`${tag}_blackMs`] = Math.round(black); res.metrics[`${tag}_maskAtReveal`] = maskAt; res.metrics[`${tag}_fromRequestMs`] = Math.round(show.t - t0);
+    // 明転後に写真が適用されるまで
+    const later = await page.waitForFunction(() => window.__drone.vrPhotoMask() === 15, null, { polling: 200, timeout: 40000 }).then(() => true, () => false);
+    res.notes.push(`${tag}: 完全な暗転 ${Math.round(black)}ms (要求から明転の最初のフレームまで ${Math.round(show.t - t0)}ms) / 明転の最初のフレームの写真 mask=${maskAt} (15=全部) / その後 全部適用=${later}`);
+    return { black, maskAt, later };
+  });
+}
+async function natenter(ctx) {
+  const res = newResult();
+  // 1) 通常
+  await natenterRun(ctx, res, '通常', openApp);
+  const b1 = res.metrics['通常_blackMs'], m1 = res.metrics['通常_maskAtReveal'];
+  if (m1 != null && m1 !== 15) res.failures.push(`通常: 自然に入って暗転が明けた最初のフレームで写真が全部は適用されていない (mask=${m1}, 15 が全部): 低ポリの木・雲・グラデーションの空が一瞬見える`);
+  if (b1 != null && b1 > 4500) res.failures.push(`通常: 完全な暗転が長すぎる (${b1}ms > 4500ms)`);
+  // 2) 空の写真が 8 秒遅れる: 暗転はタイムアウトで終わる (4.5 秒以内)、写真は後から適用
+  await natenterRun(ctx, res, '空8秒遅れ', (c) => openDelayed(c, 8000, /sky_land_4096/));
+  const b2 = res.metrics['空8秒遅れ_blackMs'];
+  if (b2 != null && b2 > 4500) res.failures.push(`空の写真が遅れた時: 暗転が 4.5 秒で打ち切られない (${b2}ms)`);
+  if (b2 != null && res.notes.some((n) => /空8秒遅れ.*全部適用=false/.test(n))) res.failures.push('空の写真が遅れた時: 遅れて届いても適用されない');
+  return finish(res);
+}
+
 export const SCENARIOS = {
   boot,
   'mode:mr': modeScenario('mr'),
@@ -728,4 +1131,10 @@ export const SCENARIOS = {
   physics,
   soak,
   natdet,
+  netfail,
+  overlay,
+  xrvis,
+  onepass,
+  natfx,
+  natenter,
 };

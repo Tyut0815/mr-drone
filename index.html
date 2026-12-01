@@ -219,7 +219,7 @@
 <script type="module">
 import * as THREE from 'three';
 
-const APP_VERSION = 'v1.5';                                    // 開始画面に表示するビルド識別子
+const APP_VERSION = 'v1.6-rc';                                    // 開始画面に表示するビルド識別子
 const DEBUG = new URLSearchParams(location.search).has('debug');
 const DIAG = DEBUG || new URLSearchParams(location.search).has('diag');   // ?diag (または ?debug): 自己診断 (フレーム間隔・JS時間・描画量・写真の読み込み・環境・エラー → 報告)。無ければ測定もリスナーも一切無い
 const NAT_SWAY_Q = new URLSearchParams(location.search).get('sway') === '1';   // ?sway=1: 自然の樹木の揺れ (頂点シェーダーの差し替え) を有効にする。既定は無効 (C.NAT_TREE_SWAY)
@@ -292,6 +292,7 @@ const C = Object.freeze({
   VR_VIGNETTE: true, VR_VIGNETTE_MAX: 0.55, VR_VIG_SPEED: 8, VR_VIG_YAW: 1.5, VR_VIG_AP: 1.2,   // 酔い対策のビネット: 有効 / 最大の濃さ / 最大になる視点速度 [m/s] / 旋回速度 [rad/s] / 穴の大きさ (HEAD と同じ)
   COMFORT_V: 0.55, COMFORT_VY: 0.70, COMFORT_YAW: 0.50, COMFORT_TAU: 0.25, COMFORT_VIG_MIN: 0.36, COMFORT_VIG_MAX: 0.88, COMFORT_APERTURE: 1.08, COMFORT_APERTURE_MIN: 0.58,   // 一人称の快適モード (自然のFPVだけ。入力の整形): 水平速度 / 上下 / 旋回の倍率 / スティックの一次遅れの時定数 [s] / 常時の最小ビネット濃さ / 最大の濃さ / 穴の大きさ (既定 → 最小)
   VR_FADE_S: 0.25, VR_HOLD_S: 0.5,         // 切替時の暗転(出/入それぞれ) [s] / 右スティック長押しの時間 [s]
+  VR_PHOTO_WAIT_S: 4,                      // 自然へ入る暗転: 写真素材 (空・地面・木・草) がそろうまで真っ暗のまま待つ上限 [s]。そろわなければ従来の見た目で明け、届いた順に差し替わる
   EXIT_HOLD: 1.0,                          // 両手のグリップを同時に握り続けて終了メニューを開く時間 [s]
   VR_NEAR: 0.05, VR_FAR: 2500,             // VR中のカメラ範囲 [m] (霧で見えなくなる距離より十分遠く / HUD・暗幕より手前)
   NET_MAX_POS_VR: 400,                     // VRワールドで受信する座標の上限 [m]
@@ -391,6 +392,7 @@ function createDrone(opts) {
   // プロペラのマテリアルは4基で共有 (回転数に応じて ブレード→半透明ディスク へクロスフェード)
   const bladeMat = new THREE.MeshStandardMaterial({ color: 0x2a2d33, metalness: 0.2, roughness: 0.6, transparent: true, opacity: 1 });
   const discMat = new THREE.MeshBasicMaterial({ color: 0xcfd6de, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide });
+  discMat.forceSinglePass = true;                          // 透明+両面は three r170 が毎描画 2 パス (裏→表) にして material.needsUpdate=true を立て、毎フレーム getProgram/cloneUniforms を再実行する (割当の主因)。平らな面なので 1 回でよい
   const ledGeo = new THREE.SphereGeometry(0.0065, 10, 8);
   const props = [];
   for (let i = 0; i < 4; i++) {
@@ -1629,7 +1631,7 @@ function resetMonitor() {                                    // セッション�
 const audio = { ctx: null, oscs: [], mults: [1, 1.012, 2.003], master: null, bp: null, noiseGain: null, panner: null, t: 0 };
 
 function initAudio() {
-  if (audio.ctx) { try { audio.ctx.resume(); } catch (e) { /* ignore */ } return; }
+  if (audio.ctx) { try { audio.ctx.resume().catch(() => {}); } catch (e) { /* ignore */ } return; }
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
@@ -1654,7 +1656,7 @@ function initAudio() {
     ns.connect(bp); bp.connect(ng); ng.connect(master); ns.start();
     master.connect(panner); panner.connect(ctx.destination);
     audio.master = master; audio.bp = bp; audio.noiseGain = ng; audio.panner = panner;
-    ctx.resume();
+    try { ctx.resume().catch(() => {}); } catch (e) { /* ignore */ }
   } catch (e) { audio.ctx = null; audio.oscs.length = 0; }
 }
 
@@ -1668,7 +1670,7 @@ function stopAudio() {
     const t = ctx.currentTime;
     master.gain.cancelScheduledValues(t); master.gain.setValueAtTime(master.gain.value, t); master.gain.linearRampToValueAtTime(0, t + 0.12);
   } catch (e) { /* ignore */ }
-  setTimeout(() => { try { ctx.close(); } catch (e) { /* ignore */ } }, 200);
+  setTimeout(() => { try { ctx.close().catch(() => {}); } catch (e) { /* ignore */ } }, 200);
 }
 
 function updateAudio(avgRpm, now, lpos, lquat) {
@@ -2102,6 +2104,13 @@ function vrPhotoPump(all) {
 /** 診断 (?debug): 適用済みの写真グループ (ビット 1 空 / 2 地面 / 4 木 / 8 草) と HUD の 1 行。✓ = 適用済み / … = 読み込み・準備中 / ✗ = 取得に失敗 (従来の見た目のまま)。 */
 function vrPhotoMask() { const p = vrw.ph; return (p.sky === 2 ? 1 : 0) | (p.ground === 2 ? 2 : 0) | (p.imp === 2 || p.trees === 2 ? 4 : 0) | (p.cards === 2 ? 8 : 0); }
 function vrPhotoState() { const p = vrw.ph, f = vrPhoto.failed, m = (a, fl) => a === 2 ? '✓' : fl ? '✗' : '…'; return [m(p.sky, f.sky), m(p.ground, f.ground), p.imp === 2 ? '✓' : p.trees === 2 ? '△' : (f.imp && f.trees) ? '✗' : '…', m(p.cards, f.cards)]; }
+/** 自然へ入る暗転で待つべき写真グループが残っているか: 取得・展開・GPU への転送・差し替え (裏のコンパイル) のどれかがまだで、失敗もしていない。?sway=1 (樹木は従来の見た目のまま) の木は待たない。 */
+function vrPhotoPending() {
+  if (vrPhoto.state === 0) return false;
+  const p = vrw.ph, f = vrPhoto.failed;
+  for (const g of ['sky', 'ground', 'cards']) if (p[g] !== 2 && !f[g]) return true;
+  return !nat.sway.on && p.imp !== 2 && p.trees !== 2 && !(f.imp && f.trees);
+}
 function vrPhotoLine() { const t = vrPhotoState(); return '写真: 空' + t[0] + ' 地面' + t[1] + ' 木' + t[2] + ' 草' + t[3]; }
 /** 世界ができていれば、グループ g の材質を写真用へ差し替える (1回だけ)。自然の世界が見えている時は、先に裏でコンパイルしてから差し替える (その間は従来の見た目)。 */
 function vrPhotoUpgrade(g) {
@@ -2926,7 +2935,7 @@ const vigQuad = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), vigMat);
 vigQuad.position.set(0, 0, -1); vigQuad.renderOrder = 1000; vigQuad.frustumCulled = false; vigQuad.visible = false; vigQuad.name = 'vrVignette';
 camera.add(fadeQuad, vigQuad);
 
-const fade = { phase: 0, t: 0, a: 0, kind: 0, arg: 0, black: 0, hold: 0 };    // phase: 0=なし 1=暗転中(出) 2=明転中(入)。kind: 1=ワールド切替 (arg=行き先 0=MR 1=自然 2=試験場) 2=視点切替 3=試験場の科目切替 (arg=科目。立ち位置が変わる時だけ)。black: 真っ暗で描いたフレーム数 / hold: 切替後に真っ暗のまま待つ残りフレーム数
+const fade = { phase: 0, t: 0, a: 0, kind: 0, arg: 0, black: 0, hold: 0, wait: 0 };    // phase: 0=なし 1=暗転中(出) 2=明転中(入)。kind: 1=ワールド切替 (arg=行き先 0=MR 1=自然 2=試験場) 2=視点切替 3=試験場の科目切替 (arg=科目。立ち位置が変わる時だけ)。black: 真っ暗で描いたフレーム数 / hold: 切替後に真っ暗のまま待つ残りフレーム数
 const vrHold = { t0: 0, fired: false, step: 0 };               // 右スティック長押し
 /** 終了メニュー (アプリ内で終了): 両手のグリップ長押し (XR) / Backspace (デスクトップ)。open の間は操縦入力・ボタンを全てここで受ける。 */
 const xit = { t0: 0, fired: false, step: 0, open: false, rtBlock: false, mesh: null, cap: null, ctx: null, tex: null, cctx: null, ctex: null, capStep: -1 };
@@ -2935,7 +2944,9 @@ const worldId = (w) => (typeof w === 'number' ? w : w ? 1 : 0);   // 旧い呼�
 function vrRequestWorld(w) {
   const id = worldId(w);
   if (fade.phase !== 0 || id === world.id || !placed || spec.on || cal.active) return false;   // 手動の位置合わせ中は切り替えない (実物の2点に触れている最中)
-  fade.phase = 1; fade.t = 0; fade.black = 0; fade.hold = 0; fade.kind = 1; fade.arg = id; return true;
+  fade.phase = 1; fade.t = 0; fade.black = 0; fade.hold = 0; fade.kind = 1; fade.arg = id;
+  if (id === 1) { try { vrPhotoLoad(); } catch (e) { /* 取得は世界を作る時にもう一度始める */ } }   // 自然へ: 写真素材の取得を暗転の始まりから (済み・取得中なら何もしない)
+  return true;
 }
 function vrRequestCam() {
   if (!world.vr || world.mrx || fade.phase !== 0 || spec.on) return false;
@@ -2952,9 +2963,10 @@ function vrFadeStep(dt) {
     if (fade.t >= 1 && fade.black++ >= 1) {                   // 真っ暗のフレームを1枚描き終えた: 世界/視点を切り替える
       let ok = true;
       try { if (fade.kind === 1) applyWorld(fade.arg); else if (fade.kind === 3) exSetItem(fade.arg); else { world.cam = world.cam === 0 ? 1 : 0; rigS.init = false; rigS.keep = false; rigS.vig = 0; } } catch (e) { ok = false; vrFail(e); }
-      if (ok) { fade.phase = 2; fade.t = 0; fade.hold = 3; }  // 失敗時は vrFail がフェードを破棄済み (MRが見える状態)
+      if (ok) { fade.phase = 2; fade.t = 0; fade.hold = 3; fade.wait = fade.kind === 1 && world.id === 1 && vrPhotoPending() ? performance.now() + C.VR_PHOTO_WAIT_S * 1000 : 0; }  // 失敗時は vrFail がフェードを破棄済み (MRが見える状態)
     }
   } else if (fade.hold > 0) { fade.hold--; fade.a = 1; }       // 切替直後の重いフレームは真っ暗のまま
+  else if (fade.wait > 0 && world.id === 1 && performance.now() < fade.wait && vrPhotoPending()) fade.a = 1;   // 自然: 写真がそろうまで真っ暗のまま (natFrame が 1 フレーム 1 枚ずつ GPU へ送る)。明けてから低ポリの木・雲・空が写真へ切り替わる (ちらつき・転送の引っかかりが見える) のを防ぐ
   else {
     fade.t += dt / C.VR_FADE_S;
     fade.a = Math.max(0, 1 - fade.t);
@@ -3372,6 +3384,7 @@ function natCycleWind() {
 function natEnter() {
   nat.hold = true; nat.wt = 0; nat.wspd = 0; nat.w.set(0, 0, 0); nat.wEst.set(0, 0, 0); nat.wDot.set(0, 0, 0); nat.wFf.set(0, 0, 0);
   nat.note = ''; nat.noteT = 0; nat.recallPrev = false; nat.brake = false; nat.landFf = 0; nat.gPrev = sim.groundY; natReseed();
+  nat.fxOff = false; nat.fxErr = '';                         // 前回の自然で出た見た目の例外を持ち越さない (入り直せば見た目の更新を再開する)
   comfortIdle();                                             // 快適モードのなめらか化の状態も 0 から (前に自然を出た時の値を持ち込まない)
 }
 /* ---- 一人称の快適モード (酔い軽減)。自然のFPV (world.id===1 && world.cam===0) の間だけ働く入力の整形。操縦者目線・MR・試験場・MR試験には影響しない。
@@ -3488,9 +3501,10 @@ function natClouds(dt) {
 }
 /** 毎フレーム (自然・パイロットも観戦も): 吹き流し・雲・霧。観戦(PC)は物理が無いので風の時計をここで進める。 */
 function natFrame(dt, now, spectator) {
-  if (!vrw.built || !vrw.socks || nat.fxOff) return;
-  vrPhotoPump();                                              // 写真素材: 1フレームに1枚だけ GPU へ転送 (例外は中で止める)
-  vrBillSelect();                                             // 写真板・草: 縁の切り方 (XR のマルチサンプルの時だけ alphaToCoverage)
+  if (!vrw.built || !vrw.socks) return;
+  try { vrPhotoPump(); } catch (e) { /* 写真素材: 1フレームに1枚だけ GPU へ転送。見た目の更新 (nat.fxOff) が止まっても写真の転送は続ける (片方の失敗でもう片方を止めない) */ }
+  try { vrBillSelect(); } catch (e) { /* 写真板・草: 縁の切り方 (XR のマルチサンプルの時だけ alphaToCoverage) */ }
+  if (nat.fxOff) return;
   try { natFrameBody(dt, now, spectator); } catch (e) { nat.fxOff = true; nat.fxErr = String(e); }   // 見た目だけの更新。万一の例外で VR を落とさない (以後この更新だけ止める。飛行・風の物理は続く)
 }
 function natFrameBody(dt, now, spectator) {
@@ -3790,9 +3804,10 @@ function exBuildWorld() {
   sky.renderOrder = -1000;   // 試験場は v1.3 と同じく空を最初に描く: 地面 (renderOrder -900, depthWrite なし) が深度を書かないので、自然用の VR_SKY_ORDER (500) だと空が地面を上から塗りつぶす
   // 補助表示: 現在の目標の輪 (地面) と 機体の真下の点 (影の点)
   const tgt = new THREE.Mesh(new THREE.RingGeometry(0.5, 0.62, 56).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffe14a, transparent: true, opacity: 0.9, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+  tgt.renderOrder = 3.1;
   tgt.name = 'exTarget'; tgt.frustumCulled = false; tgt.userData.aid = true; tgt.visible = false;
   const dot = new THREE.Mesh(new THREE.CircleGeometry(0.09, 20).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x55f0ff, transparent: true, opacity: 0.95, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -5 }));
-  dot.name = 'exShadowDot'; dot.frustumCulled = false; dot.userData.aid = true; dot.visible = false;
+  dot.renderOrder = 3.2; dot.name = 'exShadowDot'; dot.frustumCulled = false; dot.userData.aid = true; dot.visible = false;
   exw.fog = new THREE.FogExp2(0xcfe3ef, C.EX_FOG);
   const group = new THREE.Group(); group.name = 'exWorld';
   group.add(sky, ground, hills, props, paint, penZ, failZ, cones, pylons, poles, labels, figs, boards, socks, treeC, treeB, tgt, dot);
@@ -5409,10 +5424,11 @@ function mrxBuild() {
   const labels = new THREE.Mesh(emptyGeo(), new THREE.MeshBasicMaterial({ map: EX_ATL.tex, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 })); labels.name = 'mrxLabels';
   const props = new THREE.Mesh(emptyGeo(), new THREE.MeshLambertMaterial({ vertexColors: true })); props.name = 'mrxProps';
   const ring = new THREE.Mesh(new THREE.RingGeometry(0.5, 0.62, 56).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffe14a, transparent: true, opacity: 0.9, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
-  ring.name = 'mrxTarget'; ring.userData.aid = true; ring.visible = false;
+  // 重ね順: 透明は深度を書かないので見た目の前後は renderOrder だけで決まる。区画の塗り 1 < 線の縁取り 2 < (機体の影 2.9) < 外枠 3 < 目標の輪 3.1 < 影の点 3.2 (遠い輪 4/5・字幕 997+・HUD 999・暗転 1001 より下)
+  ring.renderOrder = 3.1; ring.name = 'mrxTarget'; ring.userData.aid = true; ring.visible = false;
   const dot = new THREE.Mesh(new THREE.CircleGeometry(0.09, 20).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x55f0ff, transparent: true, opacity: 0.95, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -5 }));
-  dot.name = 'mrxShadowDot'; dot.userData.aid = true; dot.visible = false;
-  const outline = new THREE.Mesh(emptyGeo(), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.95, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 })); outline.name = 'mrxOutline';
+  dot.renderOrder = 3.2; dot.name = 'mrxShadowDot'; dot.userData.aid = true; dot.visible = false;
+  const outline = new THREE.Mesh(emptyGeo(), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.95, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 })); outline.renderOrder = 3; outline.name = 'mrxOutline';
   // 遠くの機体の輪 (補助表示のみ): 実寸 30 cm の機体は 8 m 先で約 2°。見失わないよう、目から 7 m を超えたら機体を囲む細い輪を常にこちら向きで出す (見かけの大きさ一定。本番表示では出さない)
   const far = new THREE.Mesh(new THREE.RingGeometry(0.86, 1, 40), new THREE.MeshBasicMaterial({ color: 0x55f0ff, transparent: true, opacity: 0, depthTest: false, depthWrite: false, fog: false, toneMapped: false }));
   far.name = 'mrxFarRing'; far.userData.aid = true; far.visible = false; far.frustumCulled = false; far.renderOrder = 5; scene.add(far);
@@ -6773,6 +6789,7 @@ const RP_STAGES = [
     const D = B.D, track = B.track, root = rp.root;
     const fg = track(rpFloorGeo(B.TP, B.TC, 0.12, 0.05));
     rp.floor = new THREE.Mesh(fg, track(new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.55, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 })));
+    rp.floor.material.forceSinglePass = true;                // 平らな軌跡の帯 (理由は機体の円盤と同じ: 2パス描画を避ける)
     rp.floor.frustumCulled = false; rp.floor.name = 'rpFloorTrail'; root.add(rp.floor);
     const ev = D.ev, F = D.faults, nF = Math.min(F.length, RP_PIN_MAX), ftm = new Float32Array(F.length).fill(-1), smp = rp.s;
     for (let i = 0; i < ev.n; i++) if (ev.k[i] === REC_EV.FAULT) { const fi = ev.a[i]; if (fi >= 0 && fi < F.length && ftm[fi] < 0) ftm[fi] = ev.t[i]; }
@@ -7447,6 +7464,7 @@ function rbOpen() {
     rb.mesh = new THREE.Mesh(g, m); rb.mesh.name = 'recBoard'; rb.mesh.frustumCulled = false; rb.res.push(g, m, rb.tex);
     // 選択の枠: 半透明の面 (大きさは scale) + 細い枠 (4 本の帯の頂点を書き換える)
     const hg = new THREE.PlaneGeometry(1, 1), hm = new THREE.MeshBasicMaterial({ color: 0x2f6fd0, transparent: true, opacity: 0.35, depthWrite: false, side: THREE.DoubleSide, fog: false, toneMapped: false });
+    hm.forceSinglePass = true;                               // 平面 (2パス描画を避ける)
     rb.hl = new THREE.Mesh(hg, hm); rb.hl.visible = false; rb.hl.frustumCulled = false; rb.hl.renderOrder = 1;
     const bg = new THREE.BufferGeometry(); bg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(48), 3)); const bi = []; for (let i = 0; i < 4; i++) bi.push(i * 4, i * 4 + 1, i * 4 + 2, i * 4, i * 4 + 2, i * 4 + 3); bg.setIndex(bi);
     const bm = new THREE.MeshBasicMaterial({ color: 0x7fc4ff, side: THREE.DoubleSide, fog: false, toneMapped: false }); rb.hlB = new THREE.Mesh(bg, bm); rb.hlB.visible = false; rb.hlB.frustumCulled = false; rb.hlB.renderOrder = 2;
@@ -7878,7 +7896,7 @@ function dgPeriod() {
 }
 /** 測定の開始 (セッションが始まった時) */
 function dgBegin(session) {
-  dgReset(false); diag.rate = 0;
+  dgReset(false); diag.rate = 0; diag.began = true;            // began: dgBegin を見たセッションだけ onXREnd で dgFinish する (開始に失敗したセッションの終了で空の報告を作らない)
   try { if (session) { diag.rate = session.frameRate || 0; session.addEventListener('frameratechange', () => { diag.rate = session.frameRate || 0; }); } } catch (e) { /* ignore */ }
 }
 function dgFrameBegin(time, xf) {
@@ -7960,14 +7978,15 @@ function dgEnv() {
   if (s) {
     e.xr = true; e.sessionMode = 'immersive-ar';
     try { e.blend = s.environmentBlendMode; e.visibility = s.visibilityState; e.features = Array.from(s.enabledFeatures || []); e.frameRate = s.frameRate || 0; e.supportedFrameRates = Array.from(s.supportedFrameRates || []); } catch (er) { /* ignore */ }
-    try { const l = renderer.xr.getBaseLayer(); if (l) e.layer = (l.framebufferWidth || l.textureWidth || 0) + 'x' + (l.framebufferHeight || l.textureHeight || 0); } catch (er) { /* ignore */ }
+    try { const l = renderer.xr.getBaseLayer(); if (l) { e.layer = (l.framebufferWidth || l.textureWidth || 0) + 'x' + (l.framebufferHeight || l.textureHeight || 0); e.layerKind = (typeof XRProjectionLayer !== 'undefined' && l instanceof XRProjectionLayer) ? 'XRProjectionLayer' : (typeof XRWebGLLayer !== 'undefined' && l instanceof XRWebGLLayer) ? 'XRWebGLLayer' : String((l.constructor && l.constructor.name) || 'unknown'); } } catch (er) { /* ignore */ }
+    try { e.msaaRtt = !!renderer.extensions.has('WEBGL_multisampled_render_to_texture'); } catch (er) { /* ignore */ }   // 有効なら three は XR のマルチサンプルをこの拡張で解決する (Quest の MSAA 経路の判別)
     try { e.foveation = renderer.xr.getFoveation(); e.depthSensing = renderer.xr.hasDepthSensing(); e.depthUsage = s.depthUsage || ''; e.depthFormat = s.depthDataFormat || ''; } catch (er) { /* ignore */ }
     e.fbScale = 1;                                             // アプリは setFramebufferScaleFactor を呼ばない (three の既定 1.0)
   }
   e.inputs = Object.keys(diag.inputs); e.handTracking = e.inputs.some((k) => k.indexOf(':hand:') >= 0) || !!(e.features && e.features.indexOf('hand-tracking') >= 0);
   e.net = { on: net.on, status: net.status, role: net.role, conn: net.nConn, alignKind: align.kind, alignForced: align.forced, sharedDiag: sharedSp ? sharedSp.diag : '' };
   e.world = DG_WN[world.mrx ? 3 : world.id]; e.heapMaxMB = diag.heapMax ? dgR1(diag.heapMax / 1048576) : 0;
-  if (!s && diag.envSnap) { const o = diag.envSnap; for (const k of ['sessionMode', 'blend', 'features', 'frameRate', 'supportedFrameRates', 'layer', 'foveation', 'depthSensing', 'depthUsage', 'depthFormat', 'fbScale']) if (o[k] !== undefined) e[k] = o[k]; e.xr = o.xr; }
+  if (!s && diag.envSnap) { const o = diag.envSnap; for (const k of ['sessionMode', 'blend', 'features', 'frameRate', 'supportedFrameRates', 'layer', 'layerKind', 'msaaRtt', 'foveation', 'depthSensing', 'depthUsage', 'depthFormat', 'fbScale']) if (o[k] !== undefined) e[k] = o[k]; e.xr = o.xr; }
   return e;
 }
 /** この期間に写真 (自然の世界) を使ったか: 読み込みを始めた / 自然のフレームを数えた */
@@ -8024,7 +8043,7 @@ function dgBuild(lite) {
     schema: 2, version: APP_VERSION, at: new Date().toISOString(), durationSec: all.sec, verdict, summary, reasons, notes, targetFps: fpsT, targetSrc: fpsSrc, targetMs: dgR2(T), heaviest: heavy ? heavy.k : '',
     total: all, worlds, hitches, hitchMaxMs: dgR1(diag.hitchMax), gaps: diag.gaps, nonmono: diag.nonmono, dupFrames: diag.dup, blurFrames: diag.blur,
     assets: { used, state: vrPhoto.state, totalMs: dgR1(vrPhoto.ms || 0), groups: ph, failed: failedNow, failedBefore, errors: failedNow.length ? vrPhoto.err.slice(-3) : [], files: files.slice(0, 16) },
-    errors: { total: errN, hard, window: diag.err.win, rejection: diag.err.rej, console: diag.err.con, frameCatch: fe, last: diag.err.last.slice(), frameLast: fe > 0 ? frameErr.last : '' },
+    errors: { total: errN, hard, window: diag.err.win, rejection: diag.err.rej, console: diag.err.con, frameCatch: fe, last: diag.err.last.slice(), frameLast: fe > 0 ? frameErr.last : '', natFx: nat.fxErr || '' },
     env,
   };
 }
@@ -8055,12 +8074,14 @@ function dgText(r) {
     L('UA', e.ua); L('WebGL renderer', e.glRenderer); L('WebGL vendor', e.glVendor); L('WebGL version', e.glVersion); L('XR', e.xr ? 'あり' : 'なし(デスクトップ)');
     L('セッション', e.sessionMode || '-'); L('blend', e.blend || '-'); L('許可された機能', (e.features || []).join(',') || '-'); L('session.frameRate', e.frameRate || '-'); L('supportedFrameRates', (e.supportedFrameRates || []).join(',') || '-');
     L('フレームバッファ', e.layer || '-'); L('フレームバッファ倍率', e.fbScale || '-'); L('フォービエーション', e.foveation === undefined ? '-' : e.foveation);
+    L('レイヤー種別 / MSAA拡張', (e.layerKind || '-') + ' / ' + (e.msaaRtt === undefined ? '-' : (e.msaaRtt ? 'WEBGL_multisampled_render_to_texture あり' : 'なし')));
     L('深度センシング', e.depthSensing === undefined ? '-' : (e.depthSensing ? '使用 ' + e.depthUsage + '/' + e.depthFormat : '未使用')); L('入力機器', e.inputs.join(' ; ') || '-'); L('ハンドトラッキング', e.handTracking ? 'あり' : 'なし');
     L('マルチ', e.net.on ? '参加中 状態=' + e.net.status + ' 接続' + e.net.conn + ' 位置合わせ=' + ['未', '自動', '手動'][e.net.alignKind] + ' 共有診断=' + e.net.sharedDiag : '使用なし'); L('JSヒープ最大(MB)', e.heapMaxMB || '-'); L('最後のワールド', e.world); L('DPR', e.dpr); L('画面', e.screen);
   }
   H('エラー (この報告の期間)'); L('JSエラー合計', r.errors.total); L('window error', r.errors.window); L('unhandledrejection', r.errors.rejection); L('console.error', r.errors.console); L('frame内で捕捉', r.errors.frameCatch);
   for (const s of r.errors.last) L('直近', s);
   if (r.errors.frameLast) L('frame最後', r.errors.frameLast);
+  if (r.errors.natFx) L('自然の見た目更新が停止', r.errors.natFx);
   H('JSON'); o.push(JSON.stringify(r));
   return o.join('\n');
 }
@@ -8102,7 +8123,7 @@ function dgDrawPanel(dt) {
 function dgFinish() {
   try {
     diag.envSnap = null; const e = dgEnv();
-    diag.envSnap = { xr: e.xr, sessionMode: e.sessionMode, blend: e.blend, features: e.features, frameRate: e.frameRate, supportedFrameRates: e.supportedFrameRates, layer: e.layer, foveation: e.foveation, depthSensing: e.depthSensing, depthUsage: e.depthUsage, depthFormat: e.depthFormat, fbScale: e.fbScale };
+    diag.envSnap = { xr: e.xr, sessionMode: e.sessionMode, blend: e.blend, features: e.features, frameRate: e.frameRate, supportedFrameRates: e.supportedFrameRates, layer: e.layer, layerKind: e.layerKind, msaaRtt: e.msaaRtt, foveation: e.foveation, depthSensing: e.depthSensing, depthUsage: e.depthUsage, depthFormat: e.depthFormat, fbScale: e.fbScale };
     const r = dgBuild(false); diag.last = { r, text: dgText(r) };
     try { localStorage.setItem(DG_LS_KEY, JSON.stringify({ at: r.at, verdict: r.verdict, text: diag.last.text })); } catch (er) { /* ignore (容量超過・無効) */ }
   } catch (er) { diag.last = null; }
@@ -8146,31 +8167,32 @@ if (DIAG) {                                                    // 読み込み�
  *  1回の例外でヘッドセットの映像が止まる。ここで必ず受け止め、VR中なら MR (パススルーが見える状態) へ戻し、描画だけは続ける。正常時は frameBody をそのまま呼ぶだけ。 */
 const frameErr = { n: 0, last: '' };
 function frame(time, xrFrame) {
-  if (DIAG) dgFrameBegin(time, xrFrame);
+  if (DIAG) { try { dgFrameBegin(time, xrFrame); } catch (e) { /* 診断の失敗で three の XR ループを止めない */ } }
   try { frameBody(time, xrFrame); }
   catch (e) {
     frameErr.n++; frameErr.last = String(e && e.message || e).slice(0, 200);
     try { if (world.vr || fade.phase !== 0) vrFail(e); } catch (e2) { /* ignore */ }
     try { renderer.render(scene, camera); } catch (e2) { /* ignore */ }
   }
-  if (DIAG) dgFrameEnd();
+  if (DIAG) { try { dgFrameEnd(); } catch (e) { /* 同上 */ } }
 }
 function frameBody(time, xrFrame) {
   // XR中にXRFrame無しで来た呼び出し (window側のrAF) は捨てる。three r170 は sessionstart で window ループを止めるが、
   // startXR 内の setAnimationLoop(frame) がそれを再開させるため、XR中に2系統目のループが走り、時刻基準の違う dt でシミュレーションと描画が二重に進む。
-  if (!xrFrame && renderer.xr.isPresenting) return;
+  if (!xrFrame && (renderer.xr.isPresenting || xrSession)) return;   // sessionstart 前に window 側の rAF が先に来ても、デスクトップ用フレームを走らせない (xrSession は startXR で await の前に入る / デスクトップ・プレビューでは null)
   const now = time * 0.001;
   const dt = clamp(now - lastT, 0, 0.05); lastT = now;
   if (spec.on) { try { specFrame(dt, performance.now()); } catch (e) { net.errN++; } renderer.render(scene, camera); return; }   // PC観戦モード: 自機なし。更新が失敗しても描画は続ける
   const xr = renderer.xr.isPresenting;
   frameDt = dt;
+  const xrVis = !xrSession || xrSession.visibilityState === 'visible';   // Quest のシステムメニュー = 'visible-blurred' / ヘッドセットを外す = 'hidden'。この間は入力ソースが消える → 「コントローラー無し(ハンドトラッキング)」と誤認して AUTO・自動離陸しないよう、入力処理とシミュレーションを止める (描画は続ける)
 
   // --- 入力・頭位置・平面 ---
   if (xr) {
     if (xrFrame && xrSession) {
       const ref = renderer.xr.getReferenceSpace();
       if (ref) { updateHeadXR(xrFrame, ref); updatePlanes(xrFrame, ref); if (net.on) netXrFrame(xrFrame, ref); }   // netXrFrame は内部で例外を握りつぶす
-      readXRInputs(xrSession, xrFrame, ref);
+      if (xrVis) readXRInputs(xrSession, xrFrame, ref);   // 非表示中は読まない: ソースが消えた状態で読むと prevBtn が全部 false になり、押したまま戻ると新規押下として発火する
       if (ref && world.mrx) { try { mrxXrFrame(xrFrame, ref); } catch (e) { /* アンカーが使えなくても飛行は続く */ } }
     }
   } else {
@@ -8178,7 +8200,8 @@ function frameBody(time, xrFrame) {
     head.pos.set(0, 1.6, 0); head.quat.identity(); head.fwd.set(0, 0, -1); head.fwdH.set(0, 0, -1); head.valid = true;
   }
   if (!placed && head.valid) placeDroneInitial();
-  if (xr && !input.hasController && world.ex) noCtrlT = 0;   // 試験場: コントローラーを見失っても AUTO (= お手本飛行) にしない。スティックは中立のまま (位置安定ONならその場で静止、OFFなら惰性と風で流れる)。試行はそのまま続く
+  if (xr && !xrVis) noCtrlT = 0;                             // 非表示中: モード・位置安定・自動離陸タイマーは今の状態のまま据え置く
+  else if (xr && !input.hasController && world.ex) noCtrlT = 0;   // 試験場: コントローラーを見失っても AUTO (= お手本飛行) にしない。スティックは中立のまま (位置安定ONならその場で静止、OFFなら惰性と風で流れる)。試行はそのまま続く
   else if (xr && !input.hasController) {
     if (world.vr && !world.ex && !nat.hold) natSetHold(true);   // 自然で位置安定OFFのままコントローラーを置いた: ハンドトラッキングはAUTO固定なので位置安定ONへ戻す
     sim.mode = MODE_AUTO;                                    // ハンドトラッキング時はAUTO固定
@@ -8191,7 +8214,8 @@ function frameBody(time, xrFrame) {
   if (world.mrx) mrxUpdate(dt);                              // MR試験: 配置中の追従・広さの確認
 
   // --- 固定タイムステップ ---
-  if (placed && !dbg.freeze) {
+  if (!xrVis) acc = 0;                                       // 非表示中はシミュレーションを止める (機体・試験タイマー (sim.t)・記録が進まない)。戻った時に溜まった分を一気に回さないよう acc も 0
+  else if (placed && !dbg.freeze) {
     acc += dt;
     let n = 0;
     while (acc >= C.DT && n < C.MAX_STEPS) { stepSim(C.DT); acc -= C.DT; n++; }
@@ -8228,6 +8252,7 @@ function frameBody(time, xrFrame) {
     const gy = vrGround(pos.x, pos.z); shadow.position.set(pos.x, gy + 0.03, pos.z);
     tmpV.set(vrw.nx, vrw.ny, vrw.nz); shadow.quaternion.setFromUnitVectors(Y_AXIS, tmpV);
   } else { shadow.position.set(pos.x, sim.groundY + (world.ex && !world.mrx ? 0.03 : 0.004), pos.z); if (world.ex) shadow.quaternion.identity(); }
+  shadow.renderOrder = world.ex ? 2.9 : 1;                  // 試験場: 透明な区画の塗り (1) と同順位だと重なりが深度順で不定 → 塗り・縁取りの上、外枠・目標の輪の下に固定 (MR・自然は従来の 1)
   const ss = (0.34 + h * 0.2) * ownScale; shadow.scale.set(ss, 1, ss);   // ownScale: 自然・操縦者目線で遠い機体を拡大している間だけ 1 でない
   shadowMat.opacity = 0.6 * clamp(1 - h / (2.2 * ownScale), 0, 1);
   shadowBias.value = xr && !world.vr && renderer.xr.hasDepthSensing() ? C.SHADOW_DEPTH_BIAS : 0;   // VR中は深度メッシュを描かない → 影を手前へずらす必要なし
@@ -8317,12 +8342,20 @@ async function startXR(roomName) {
     if (s && (!s.gamepad || s.hand) && !input.hasController) toggleFlight();
   });
   session.addEventListener('visibilitychange', () => {       // ヘッドセットを外して戻った時などに音を復帰
-    if (session.visibilityState === 'visible' && audio.ctx && audio.ctx.state !== 'running') { try { audio.ctx.resume(); } catch (e) { /* ignore */ } }
+    const ac = audio.ctx;
+    if (ac) {                                                // 非表示中は音を止める (システムメニュー中に機体音が鳴り続けない) / 戻ったら再開。閉じたコンテキストの suspend/resume は reject するので catch
+      if (session.visibilityState === 'visible') { if (ac.state !== 'running') { try { ac.resume().catch(() => {}); } catch (e) { /* ignore */ } } }
+      else { try { ac.suspend().catch(() => {}); } catch (e) { /* ignore */ } }
+    }
     if (session.visibilityState !== 'visible') exSpeakStop();   // ヘッドセットを外した: 試験員の声を止める
   });
   renderer.setAnimationLoop(frame);                         // setSession より前に登録する: three は sessionstart で window 側のループを止めるので、後から呼ぶと window ループが再開して XR 中に frame() が二重に呼ばれる
   try { await renderer.xr.setSession(session); }
-  catch (err) { try { await session.end(); } catch (e) { /* ignore */ } throw err; }
+  catch (err) {
+    try { await session.end(); } catch (e) { /* ignore */ }
+    if (!renderer.xr.isPresenting) { try { renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); renderer.setSize(window.innerWidth, window.innerHeight); } catch (e) { /* ignore */ } }   // three の onSessionEnd が先に走っていると 0x0 / 比率が XR 用のままになり、デスクトップの画面が真っ黒になる
+    throw err;
+  }
   renderer.domElement.style.display = 'block';
   startEl.classList.add('hidden');
   placeHud();
@@ -8343,7 +8376,7 @@ async function startXR(roomName) {
 }
 
 function onXREnd() {
-  if (DIAG) dgFinish();                                      // ?diag: 報告を確定して保存 (セッション情報が消える前)
+  if (DIAG && diag.began) { diag.began = false; dgFinish(); }   // ?diag: 報告を確定して保存 (セッション情報が消える前)
   netLeave(false);                                           // 退室 (bye を送ってから接続を閉じる)。他機・音・タグは即座に破棄
   xrSession = null;
   stopAudio();
@@ -8654,7 +8687,7 @@ async function netJoin(roomName, role) {
 }
 /** 参加失敗/切断: ルームを抜けてソロ飛行へ (HUDに短い通知)。retry=true (サーバーに繋がらない/切れた) なら、XRセッション/観戦が続いている間だけ
  *  NET_RETRY_MS 後に自動で再参加を試みる (最大 NET_RETRY_MAX 回)。公開シグナリングサーバーの一時的な不調で、その回のフライト全体がソロになるのを避ける。 */
-function netFail(gen, text, statusText, retry) {
+function netFail(gen, text, statusText, retry, delayMs) {   // delayMs: 再参加までの待ち (省略 = C.NET_RETRY_MS)
   if (gen !== net.gen) return;
   const roomName = net.room, role = net.role;
   netLeave(true);
@@ -8665,7 +8698,7 @@ function netFail(gen, text, statusText, retry) {
     net.retryTimer = setTimeout(() => {
       net.retryTimer = 0;
       if (!net.on && (role === 'spectator' ? spec.on : !!xrSession)) { const p = netJoin(roomName, role); if (p && p.catch) p.catch(() => {}); }
-    }, C.NET_RETRY_MS);
+    }, delayMs || C.NET_RETRY_MS);
   }
 }
 
@@ -8706,7 +8739,7 @@ function netStartPeer(peer, slot, gen) {
   }
   peer.on('connection', (c) => { try { if (net.peer === peer) netOnIncoming(c); else c.close(); } catch (e) { /* ignore */ } });
   peer.on('open', () => { if (net.peer === peer) { net.reconnectN = 0; if (net.status === 'reconnecting') netSetStatus('ready'); netRescan(); } });   // シグナリング再接続後: 切れていた間に見失った相手を探し直す
-  peer.on('disconnected', () => { if (net.peer === peer) { netSetStatus('reconnecting'); net.reconnectAt = performance.now() + 500; } });   // P2Pは生きたまま。シグナリングだけ再接続
+  peer.on('disconnected', () => { if (net.peer === peer) { netSetStatus('reconnecting'); net.reconnectAt = Math.max(net.reconnectAt, performance.now() + 500); } });   // (max: netTick が失敗のたびに伸ばす指数バックオフを毎回 0.5 秒へ巻き戻さない) P2Pは生きたまま。シグナリングだけ再接続
   peer.on('close', () => { if (net.peer === peer && gen === net.gen) netFail(gen, 'ルーム接続が切れました。1人で飛行します', 'ルーム接続が切れました', true); });
   // ('error' は tryPeer で登録済みのハンドラが netOnPeerError へ渡す)
   net.pingAt = net.gossipAt = 0; net.tickAt = performance.now();
@@ -8802,7 +8835,7 @@ function trySend(ps, str) {
 }
 function netConnectTo(slot, fast) {
   const p = net.peer;
-  if (!p || p.destroyed || p.disconnected || slot === net.slot || slot < 0 || slot >= C.NET_SLOTS) return;
+  if (!p || p.destroyed || p.disconnected || !p.open || slot === net.slot || slot < 0 || slot >= C.NET_SLOTS) return;
   const ps0 = net.peers.get(slot);
   if ((ps0 && ps0.conn) || net.pending.has(slot)) return;
   const now = performance.now(), tr = net.tried.get(slot);
@@ -8859,6 +8892,10 @@ function netOnPeerError(err) {
     const m = /-(\d{1,2})$/.exec(String(err.message || '').trim());
     const c = m ? net.pending.get(+m[1]) : null;
     if (c && !c.open) dropPending(c);                          // 保留中の接続を即解放 (RTCPeerConnectionを残さない)
+    return;
+  }
+  if (t === 'unavailable-id') {                                // 入室後に来た = 自分の peer.reconnect() の時に、切れていた間に同じ ID を別の人に取られていた (シグナリングが先に ID を手放す)。再接続を待ち続けると2人が同じスロットを名乗る → 退室して空きスロットへ入り直す。入室前 (net.ready=false) の取り合いは claimSlot/tryPeer が扱う
+    if (net.ready && net.peer) netFail(net.gen, 'スロットが他の人と重なったため、ルームへ入り直します', 'スロットが重複しました。再入室します', true, 1500);   // 原因はサーバー不調ではなく ID の取り合い: 20 秒待たず短い待ちで空きスロットへ入り直す
     return;
   }
   if (t === 'network' || t === 'server-error' || t === 'socket-error' || t === 'socket-closed') {
