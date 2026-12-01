@@ -221,6 +221,7 @@ import * as THREE from 'three';
 
 const APP_VERSION = 'v1.4';                                    // 開始画面に表示するビルド識別子
 const DEBUG = new URLSearchParams(location.search).has('debug');
+const DIAG = DEBUG || new URLSearchParams(location.search).has('diag');   // ?diag (または ?debug): 自己診断 (フレーム間隔・JS時間・描画量・写真の読み込み・環境・エラー → 報告)。無ければ測定もリスナーも一切無い
 const NAT_SWAY_Q = new URLSearchParams(location.search).get('sway') === '1';   // ?sway=1: 自然の樹木の揺れ (頂点シェーダーの差し替え) を有効にする。既定は無効 (C.NAT_TREE_SWAY)
 /* 開始画面のURL指定。?mode=mr|nature|exam|mrexam|multi|watch / ?world=vr|exam|mrexam (従来どおり。mr 以外の値はMR) / ?room= (みんなで。PCでは観戦)。
  * ?mode= か ?world= がある時だけ、読み込み時に黙って開始を試みる (ない時はプレイ方法の選択画面)。?room= だけなら みんなで / 観戦 の説明画面を開いてルーム名を入れておく。 */
@@ -1291,6 +1292,7 @@ function drawHud(alt, spd, noPlane, ctrl) {
 }
 
 function updateHud(dt) {
+  if (diag.panel) { dgDrawPanel(dt); return; }              // ?diag: 診断パネルが開いている間だけ HUD の代わりに描く (閉じると hud.hudInit=false で通常描画へ戻る)
   hud.acc += dt;
   if (hud.acc < 1 / C.HUD_HZ && (vrHold.step || xit.step * 10) === hud.hold) return;     // 長押しの進捗だけは即時に描き直す
   hud.acc = 0;
@@ -2024,7 +2026,9 @@ function vrPhotoLoad() {
     cards: () => atlas(vrPhoto.img.cards),
   };
   const run = (g) => {
+    if (DIAG) dgAsset(g, 'start');
     Promise.all(VR_PHOTO_GROUPS[g].map(g === 'imp' || g === 'cards' ? loadA : load)).then(() => prep[g]()).then((t) => {
+      if (DIAG) dgAsset(g, 'ready');
       vrPhoto.tex[g] = t; for (const n of VR_PHOTO_GROUPS[g]) delete vrPhoto.img[n];   // 画素は配列へ写した (空・木・草はテクスチャが画像を持つ)
       const parts = g === 'imp' ? [t.c, t.b] : g === 'ground' ? [t, vrPhoto.tex.gw] : [t];   // 1 枚ずつ GPU へ (大きな画像 2 枚を同じフレームで送らない)
       parts.forEach((x, i) => vrPhoto.queue.push({ g, t: x, last: i === parts.length - 1 }));
@@ -2036,7 +2040,7 @@ function vrPhotoLoad() {
 }
 /** グループ g が使えない (取得・展開・GPU への転送の失敗): 記録して、そのグループは従来の見た目のまま。木の写真板なら、従来の低ポリの木に樹皮・葉の写真を貼る予備へ (1 回だけ)。 */
 function vrPhotoFail(g, e) {
-  vrPhoto.err.push(g + ': ' + (e && e.message || e)); vrPhoto.failed[g] = true;
+  vrPhoto.err.push(g + ': ' + (e && e.message || e)); vrPhoto.failed[g] = true; if (DIAG) dgAsset(g, 'fail', e && e.message || e);
   const q = vrPhoto.queue; for (let i = q.length - 1; i >= 0; i--) if (q[i].g === g) q.splice(i, 1);   // (同じグループの残りの画像は送らない)
   if (g === 'imp' && vrPhoto.state === 1 && vrPhoto.run) { vrPhoto.state = 2; vrPhoto.run('trees'); }
 }
@@ -2087,7 +2091,7 @@ function vrPhotoPump(all) {
     try {
       if (it.t === vrPhoto.tex.gw) { if (vrw.built && !it.t.userData.stamped) vrStampShadows(it.t); if (it.t.userData.stamped) renderer.initTexture(it.t); }   // (世界がまだ無い = 影を焼けない時は、vrPhotoUpgrade で焼いて最初の描画で送る)
       else renderer.initTexture(it.t);
-      if (it.last) { vrPhoto.ok[it.g] = true; if (vrPhoto.ok.sky && vrPhoto.ok.ground && vrPhoto.ok.imp && vrPhoto.ok.cards) vrPhoto.ms = performance.now() - vrPhoto.t0; vrPhotoUpgrade(it.g); }
+      if (it.last) { if (DIAG) dgAsset(it.g, 'gpu'); vrPhoto.ok[it.g] = true; if (vrPhoto.ok.sky && vrPhoto.ok.ground && vrPhoto.ok.imp && vrPhoto.ok.cards) vrPhoto.ms = performance.now() - vrPhoto.t0; vrPhotoUpgrade(it.g); }
     } catch (e) { vrPhotoFail(it.g, e); }
     if (!all) break;
   }
@@ -7671,6 +7675,7 @@ function readXRInputs(session, xrFrame, ref) {
     const g = gp.buttons[1], gpr = !!(g && g.pressed);
     if (s.handedness === 'left') gl = gpr; else if (s.handedness === 'right') gr = gpr;
   }
+  if (DIAG) dgGripInput(gl && !gr);                          // ?diag: 左グリップだけを1.5秒長押し = 診断パネルの開閉 (両手グリップ=終了メニューと重ならない)
   const gripBoth = gl && gr, xo = xit.open;                  // gripBoth: 両方握っている間は MR試験の配置の微調整・旋回を無視 (コースが回らない) / xo: 終了メニュー中
   for (let i = 0; i < srcs.length; i++) {
     const s = srcs[i], gp = s.gamepad;
@@ -7824,16 +7829,274 @@ function placeDroneInitial() {
   if (START_WORLD) { try { applyWorld(START_WORLD); } catch (e) { vrFail(e); } }   // ?world=vr|exam: 最初からそのVRワールド (暗転なし)
 }
 
+/* =====================================================================
+ * 16b. 自己診断 (?diag または ?debug のときだけ有効。付いていなければ下の関数は一切呼ばれず、リスナーも測定も無い)
+ *   ・XRのフレーム間隔 (rAFのタイムスタンプ) と、1フレームのJS時間 (frame() の前後の performance.now) を、ワールド別のヒストグラムに積む。
+ *     フレームごとの確保は無い (固定長の Uint32Array へ数えるだけ)。中央値・p95・p99 は報告を作る時にヒストグラムから出す (間隔 0.5ms / JS 0.1ms 刻み)。
+ *   ・renderer.info (描画呼び出し・三角形・テクスチャ・ジオメトリ) は約1秒に1回だけ読む。
+ *   ・GPU時間は測れない (Quest のブラウザに disjoint timer query は無い)。JS時間は「描画命令を出すまで」のCPU側だけ。
+ *   ・報告: ヘッドセット内は 左グリップだけを1.5秒長押し で HUD に簡易パネル / セッション終了後は開始画面に全文カード (コピー・保存)。直近の報告は localStorage にも残す。
+ *   ・物理・シミュレーションには一切触れない (読むだけ)。
+ * ===================================================================== */
+const DG_WN = ['MR', '自然', '試験場', 'MR試験'];
+const DG_IVB = 400, DG_IVS = 0.5, DG_CPB = 400, DG_CPS = 0.1;          // ヒストグラム: 間隔 0..200ms (0.5刻み) / JS 0..40ms (0.1刻み)。最後の箱は「それ以上」
+const DG_LS_KEY = 'mrdrone.diag.last';
+const dgNewW = () => ({ n: 0, sum: 0, max: 0, iv: new Uint32Array(DG_IVB), cn: 0, cs: 0, cm: 0, cp: new Uint32Array(DG_CPB), ic: 0, calls: 0, callsMax: 0, tri: 0, triMax: 0, tex: 0, geo: 0 });
+const diag = {
+  panel: false, on: DIAG,
+  w: DIAG ? [dgNewW(), dgNewW(), dgNewW(), dgNewW()] : null, cw: null, lastT: 0, tStart: 0, tEnd: 0, skip: 5, gaps: 0, c0: 0, sampT: 0,
+  rate: 0, nonmono: 0, dup: 0, skipF: false, hitch: new Float32Array(24), hitchN: 0, hitchMax: 0, heapMax: 0, assets: {}, inputs: {}, envSnap: null, startedAt: 0, drawT: 0, gripT0: 0, gripFired: false,
+  err: { win: 0, rej: 0, con: 0, last: [] }, last: null, card: null,
+};
+const dgR1 = (x) => Math.round(x * 10) / 10, dgR2 = (x) => Math.round(x * 100) / 100;
+function dgErrPush(kind, msg) { const a = diag.err.last; a.push(kind + ': ' + String(msg).slice(0, 160)); if (a.length > 5) a.shift(); }
+if (DIAG) {                                                    // 例外・unhandledrejection・console.error を数える (元の挙動は変えない)
+  window.addEventListener('error', (e) => { diag.err.win++; dgErrPush('error', (e && e.message) || 'error'); });
+  window.addEventListener('unhandledrejection', (e) => { diag.err.rej++; const r = e && e.reason; dgErrPush('rejection', (r && r.message) || r); });
+  const ce = console.error;
+  console.error = function () { diag.err.con++; try { dgErrPush('console', Array.prototype.join.call(arguments, ' ')); } catch (e) { /* ignore */ } return ce.apply(console, arguments); };
+  window.addEventListener('keydown', (e) => { if (e.code === 'F9' && !e.repeat) dgTogglePanel(); });   // デスクトップの確認用 (HUD パネルの開閉)
+}
+/** 統計の消去 (セッション開始時 / テストから)。写真の読み込み記録とエラーはページ単位なので、all = true の時だけ消す。 */
+function dgReset(all) {
+  for (const w of diag.w) { w.n = w.sum = w.max = w.cn = w.cs = w.cm = w.ic = w.calls = w.callsMax = w.tri = w.triMax = w.tex = w.geo = 0; w.iv.fill(0); w.cp.fill(0); }
+  diag.lastT = 0; diag.tStart = 0; diag.tEnd = 0; diag.skip = 5; diag.gaps = 0; diag.nonmono = 0; diag.dup = 0; diag.sampT = 0; diag.hitchN = 0; diag.hitchMax = 0; diag.hitch.fill(0); diag.heapMax = 0; diag.inputs = {}; diag.envSnap = null;
+  diag.startedAt = Date.now();
+  if (all) { diag.err.win = diag.err.rej = diag.err.con = 0; diag.err.last.length = 0; frameErr.n = 0; frameErr.last = ''; }
+}
+/** 測定の開始 (セッションが始まった時) */
+function dgBegin(session) {
+  dgReset(false); diag.rate = 0;
+  try { if (session) { diag.rate = session.frameRate || 0; session.addEventListener('frameratechange', () => { diag.rate = session.frameRate || 0; }); } } catch (e) { /* ignore */ }
+}
+function dgFrameBegin(time, xf) {
+  diag.skipF = renderer.xr.isPresenting && !xf;                // XR中に XRFrame 無しで呼ばれた (別の rAF 列からの重複呼び出し): 間隔も JS 時間も数えない
+  if (diag.skipF) { diag.dup++; return; }
+  diag.c0 = performance.now();
+  const w = diag.w[world.mrx ? 3 : world.id] || diag.w[0]; diag.cw = w;
+  const last = diag.lastT; diag.lastT = time;
+  if (!diag.tStart) diag.tStart = time;
+  diag.tEnd = time;
+  if (last <= 0) return;
+  if (diag.skip > 0) { diag.skip--; return; }                  // 開始直後の数フレームは数えない
+  const iv = time - last;
+  if (iv <= 0) { diag.nonmono++; return; }                     // 時計が戻った/同じ (別のrAF列への切替など): 数えない
+  if (iv > 1000) { diag.gaps++; return; }                      // ヘッドセットを外した等の長い中断は、ヒッチではなく「中断」として別に数える
+  w.n++; w.sum += iv; if (iv > w.max) w.max = iv;
+  let b = (iv / DG_IVS) | 0; if (b >= DG_IVB) b = DG_IVB - 1; w.iv[b]++;
+  if (iv > diag.hitchMax) diag.hitchMax = iv;
+  if (iv > (diag.rate ? 1000 / diag.rate : 1000 / 72) * 2.5) {  // 目立つヒッチ (目標の2.5倍超) は直近8件を残す
+    const k = (diag.hitchN++ % 8) * 3; diag.hitch[k] = iv; diag.hitch[k + 1] = world.mrx ? 3 : world.id; diag.hitch[k + 2] = (time - diag.tStart) / 1000;
+  }
+}
+function dgFrameEnd() {
+  if (diag.skipF) return;
+  const t = performance.now(), cpu = t - diag.c0, w = diag.cw; if (!w) return;
+  w.cn++; w.cs += cpu; if (cpu > w.cm) w.cm = cpu;
+  let b = (cpu / DG_CPS) | 0; if (b >= DG_CPB) b = DG_CPB - 1; w.cp[b]++;
+  if (t - diag.sampT >= 1000) {                                // 約1秒に1回: renderer.info・ヒープ・入力機器
+    diag.sampT = t;
+    try {
+      const i = renderer.info, c = i.render.calls, tr = i.render.triangles;
+      w.ic++; w.calls += c; w.tri += tr; if (c > w.callsMax) w.callsMax = c; if (tr > w.triMax) w.triMax = tr; w.tex = i.memory.textures; w.geo = i.memory.geometries;
+      const pm = performance.memory; if (pm && pm.usedJSHeapSize > diag.heapMax) diag.heapMax = pm.usedJSHeapSize;
+      if (xrSession) { const s = xrSession.inputSources; for (let k = 0; k < s.length; k++) { const key = (s[k].handedness || '-') + ':' + (s[k].hand ? 'hand' : 'ctrl') + ':' + (s[k].profiles ? Array.prototype.slice.call(s[k].profiles, 0, 2).join('|') : ''); diag.inputs[key] = 1; } }
+    } catch (e) { /* ignore */ }
+  }
+}
+/** 写真の読み込み記録 (vrPhotoLoad / vrPhotoPump / vrPhotoFail から)。ev: start (取得開始) / ready (展開済み) / gpu (GPUへ転送済み) / fail */
+function dgAsset(g, ev, msg) {
+  const a = diag.assets[g] || (diag.assets[g] = { start: 0, ready: 0, gpu: 0, fail: '' }), t = performance.now() - (vrPhoto.t0 || 0);
+  if (ev === 'start') a.start = dgR1(t); else if (ev === 'ready') a.ready = dgR1(t); else if (ev === 'gpu') a.gpu = dgR1(t); else if (ev === 'fail') a.fail = String(msg || 'fail').slice(0, 120);
+}
+function dgPct(h, n, step, q, maxv) {
+  if (!n) return 0; const need = Math.ceil(n * q); let c = 0;
+  for (let i = 0; i < h.length; i++) { c += h[i]; if (c >= need) return i === h.length - 1 ? maxv : (i + 0.5) * step; }
+  return maxv;
+}
+/** 複数ワールドの合算 → 数値の要約。T = 目標の間隔 [ms] (落ちたフレーム = 間隔が 1.5T 超) */
+function dgAgg(ws, T) {
+  const iv = new Uint32Array(DG_IVB), cp = new Uint32Array(DG_CPB);
+  let n = 0, sum = 0, mx = 0, cn = 0, cs = 0, cm = 0, ic = 0, calls = 0, cmx = 0, tri = 0, tmx = 0, tex = 0, geo = 0;
+  for (const w of ws) {
+    n += w.n; sum += w.sum; if (w.max > mx) mx = w.max; cn += w.cn; cs += w.cs; if (w.cm > cm) cm = w.cm; ic += w.ic; calls += w.calls; tri += w.tri;
+    if (w.callsMax > cmx) cmx = w.callsMax; if (w.triMax > tmx) tmx = w.triMax; if (w.tex > tex) tex = w.tex; if (w.geo > geo) geo = w.geo;
+    for (let i = 0; i < DG_IVB; i++) iv[i] += w.iv[i];
+    for (let i = 0; i < DG_CPB; i++) cp[i] += w.cp[i];
+  }
+  let late = 0; for (let i = 0; i < DG_IVB; i++) if ((i + 0.5) * DG_IVS > T * 1.5) late += iv[i];
+  return {
+    frames: n, sec: dgR1(sum / 1000), fps: n ? dgR1(1000 * n / sum) : 0, medMs: dgR2(dgPct(iv, n, DG_IVS, 0.5, mx)), p95Ms: dgR2(dgPct(iv, n, DG_IVS, 0.95, mx)), p99Ms: dgR2(dgPct(iv, n, DG_IVS, 0.99, mx)), maxMs: dgR1(mx),
+    late, latePct: n ? dgR2(100 * late / n) : 0,
+    cpuMedMs: dgR2(dgPct(cp, cn, DG_CPS, 0.5, cm)), cpuP95Ms: dgR2(dgPct(cp, cn, DG_CPS, 0.95, cm)), cpuMaxMs: dgR1(cm), cpuAvgMs: cn ? dgR2(cs / cn) : 0,
+    calls: ic ? Math.round(calls / ic) : 0, callsMax: cmx, tris: ic ? Math.round(tri / ic) : 0, trisMax: tmx, textures: tex, geometries: geo,
+  };
+}
+function dgEnv() {
+  const e = { version: APP_VERSION, ua: navigator.userAgent, dpr: window.devicePixelRatio || 1, screen: screen.width + 'x' + screen.height, xr: false };
+  try { const gl = renderer.getContext(), x = gl.getExtension('WEBGL_debug_renderer_info'); e.glRenderer = String(x ? gl.getParameter(x.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)); e.glVendor = String(x ? gl.getParameter(x.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR)); e.glVersion = String(gl.getParameter(gl.VERSION)); e.glDebugInfo = !!x; } catch (er) { e.glRenderer = '?'; }
+  const s = xrSession;
+  if (s) {
+    e.xr = true; e.sessionMode = 'immersive-ar';
+    try { e.blend = s.environmentBlendMode; e.visibility = s.visibilityState; e.features = Array.from(s.enabledFeatures || []); e.frameRate = s.frameRate || 0; e.supportedFrameRates = Array.from(s.supportedFrameRates || []); } catch (er) { /* ignore */ }
+    try { const l = renderer.xr.getBaseLayer(); if (l) e.layer = (l.framebufferWidth || l.textureWidth || 0) + 'x' + (l.framebufferHeight || l.textureHeight || 0); } catch (er) { /* ignore */ }
+    try { e.foveation = renderer.xr.getFoveation(); e.depthSensing = renderer.xr.hasDepthSensing(); e.depthUsage = s.depthUsage || ''; e.depthFormat = s.depthDataFormat || ''; } catch (er) { /* ignore */ }
+    e.fbScale = 1;                                             // アプリは setFramebufferScaleFactor を呼ばない (three の既定 1.0)
+  }
+  e.inputs = Object.keys(diag.inputs); e.handTracking = e.inputs.some((k) => k.indexOf(':hand:') >= 0) || !!(e.features && e.features.indexOf('hand-tracking') >= 0);
+  e.net = { on: net.on, status: net.status, role: net.role, conn: net.nConn, alignKind: align.kind, alignForced: align.forced, sharedDiag: sharedSp ? sharedSp.diag : '' };
+  e.world = DG_WN[world.mrx ? 3 : world.id]; e.heapMaxMB = diag.heapMax ? dgR1(diag.heapMax / 1048576) : 0;
+  if (!s && diag.envSnap) { const o = diag.envSnap; for (const k of ['sessionMode', 'blend', 'features', 'frameRate', 'supportedFrameRates', 'layer', 'foveation', 'depthSensing', 'depthUsage', 'depthFormat', 'fbScale']) if (o[k] !== undefined) e[k] = o[k]; e.xr = o.xr; }
+  return e;
+}
+/** 報告 (数値の連想配列)。いつ呼んでもよい (確保は報告1回分だけ)。 */
+function dgBuild() {
+  const env = dgEnv(), est = (a, t) => a.reduce((p, c) => (Math.abs(1000 / c - t) < Math.abs(1000 / p - t) ? c : p));
+  let nn = 0, ss = 0; for (const w of diag.w) { nn += w.n; ss += w.sum; }
+  const mean = nn ? ss / nn : 13.9;
+  const fpsT = diag.rate || env.frameRate || est(env.xr ? [72, 80, 90, 120] : [30, 60, 75, 90, 120, 144], mean), T = 1000 / fpsT;
+  const all = dgAgg(diag.w, T), worlds = {};
+  for (let i = 0; i < 4; i++) if (diag.w[i].n > 0 || diag.w[i].cn > 0) worlds[DG_WN[i]] = dgAgg([diag.w[i]], T);
+  const ph = {}; for (const g of Object.keys(diag.assets)) ph[g] = diag.assets[g];
+  const files = []; try { for (const r of performance.getEntriesByType('resource')) if (r.name.indexOf('/assets/') >= 0) files.push({ f: r.name.slice(r.name.lastIndexOf('/') + 1), ms: Math.round(r.duration), kb: Math.round((r.transferSize || r.encodedBodySize || 0) / 1024) }); } catch (e) { /* ignore */ }
+  const failed = Object.keys(vrPhoto.failed).filter((k) => vrPhoto.failed[k]);
+  const errN = diag.err.win + diag.err.rej + diag.err.con + frameErr.n;
+  const hitches = []; for (let i = 0, m = Math.min(8, diag.hitchN); i < m; i++) hitches.push({ ms: dgR1(diag.hitch[i * 3]), world: DG_WN[diag.hitch[i * 3 + 1]], atSec: dgR1(diag.hitch[i * 3 + 2]) });
+  hitches.sort((a, b) => a.atSec - b.atSec);
+  const reasons = [], notes = []; let lv = 0;
+  if (all.frames < 120) { lv = -1; reasons.push('計測フレームが少ない (' + all.frames + ' < 120)'); }
+  else {
+    if (all.p95Ms > T * 1.5) { lv = 2; reasons.push('p95間隔 ' + all.p95Ms + 'ms が目標 ' + dgR1(T) + 'ms の1.5倍超'); } else if (all.p95Ms > T * 1.25) { lv = Math.max(lv, 1); reasons.push('p95間隔 ' + all.p95Ms + 'ms が目標 ' + dgR1(T) + 'ms の1.25倍超'); }
+    if (all.latePct > 5) { lv = 2; reasons.push('落ちたフレーム ' + all.latePct + '% (5%超)'); } else if (all.latePct > 2) { lv = Math.max(lv, 1); reasons.push('落ちたフレーム ' + all.latePct + '% (2%超)'); }
+    if (all.cpuP95Ms > T * 0.8) notes.push('JS p95 ' + all.cpuP95Ms + 'ms が目標間隔の80%超 (CPU側が重い疑い)');
+  }
+  if (errN > 0) { lv = Math.max(lv, 2); reasons.push('JSエラー ' + errN + ' 件'); }
+  if (failed.length) { lv = Math.max(lv, 2); reasons.push('写真の読み込み失敗: ' + failed.join(',')); }
+  const verdict = lv < 0 ? 'データ不足' : lv === 2 ? '問題あり' : lv === 1 ? '注意' : '良好';
+  if (verdict === '良好') reasons.push('目標 ' + fpsT + 'fps に対し p95 ' + all.p95Ms + 'ms・落ち ' + all.latePct + '%');
+  return {
+    schema: 1, version: APP_VERSION, at: new Date().toISOString(), durationSec: all.sec, verdict, reasons, notes, targetFps: fpsT, targetMs: dgR2(T),
+    total: all, worlds, hitches, hitchMaxMs: dgR1(diag.hitchMax), gaps: diag.gaps, nonmono: diag.nonmono, dupFrames: diag.dup,
+    assets: { state: vrPhoto.state, totalMs: dgR1(vrPhoto.ms || 0), groups: ph, failed, errors: vrPhoto.err.slice(-3), files: files.slice(0, 16) },
+    errors: { total: errN, window: diag.err.win, rejection: diag.err.rej, console: diag.err.con, frameCatch: frameErr.n, last: diag.err.last.slice(), frameLast: frameErr.last },
+    env,
+  };
+}
+/** 報告の全文 (短い見出し + 1行1値 + 末尾に数値のJSON)。貼り付けてもらって機械的に読めるように。 */
+function dgText(r) {
+  const o = [], L = (k, v) => o.push(k + ': ' + v), H = (t) => o.push('', '■ ' + t);
+  o.push('MRドローン 診断レポート');
+  L('バージョン', r.version); L('日時', r.at); L('総合', r.verdict); for (const s of r.reasons) L('理由', s); for (const s of r.notes) L('注記', s);
+  H('フレーム (全ワールド合計)'); const t = r.total;
+  L('目標FPS', r.targetFps); L('計測時間(秒)', t.sec); L('計測フレーム数', t.frames); L('平均FPS', t.fps);
+  L('間隔 中央値(ms)', t.medMs); L('間隔 p95(ms)', t.p95Ms); L('間隔 p99(ms)', t.p99Ms); L('間隔 最大(ms)', t.maxMs);
+  L('落ちたフレーム数 (間隔が目標の1.5倍超)', t.late); L('落ちたフレーム率(%)', t.latePct); L('中断(1秒超)の回数', r.gaps); L('時計の逆戻り(除外)', r.nonmono); L('XRFrame無しの重複呼び出し(除外)', r.dupFrames);
+  L('JS時間 中央値(ms)', t.cpuMedMs); L('JS時間 p95(ms)', t.cpuP95Ms); L('JS時間 最大(ms)', t.cpuMaxMs);
+  H('描画 (1秒ごとの標本)'); L('描画呼び出し 平均/最大', t.calls + ' / ' + t.callsMax); L('三角形 平均/最大', t.tris + ' / ' + t.trisMax); L('テクスチャ', t.textures); L('ジオメトリ', t.geometries);
+  H('ワールド別');
+  for (const k of Object.keys(r.worlds)) { const w = r.worlds[k]; L(k, w.frames + 'フレーム ' + w.fps + 'fps 中央' + w.medMs + ' p95 ' + w.p95Ms + ' p99 ' + w.p99Ms + ' 最大' + w.maxMs + 'ms 落ち' + w.latePct + '% JS中央' + w.cpuMedMs + ' p95 ' + w.cpuP95Ms + 'ms 呼出' + w.calls + ' 三角' + w.tris); }
+  if (!Object.keys(r.worlds).length) o.push('(なし)');
+  H('ヒッチ (目標間隔の2.5倍超。直近8件)'); L('最長(ms)', r.hitchMaxMs);
+  for (const h of r.hitches) L('ヒッチ', h.ms + 'ms ' + h.world + ' ' + h.atSec + '秒時点');
+  H('写真の読み込み'); const a = r.assets;
+  L('状態', ['未読込', '読込中/完了', 'フォールバック'][a.state] || a.state); L('全グループ完了(ms)', a.totalMs || '未完了');
+  for (const g of Object.keys(a.groups)) { const x = a.groups[g]; L('写真 ' + g, x.fail ? '失敗 ' + x.fail : '取得開始' + x.start + ' 展開' + x.ready + ' GPU' + x.gpu + ' (ms、読込開始から)'); }
+  L('失敗グループ', a.failed.length ? a.failed.join(',') : 'なし'); for (const f of a.files) L('ファイル', f.f + ' ' + f.ms + 'ms ' + f.kb + 'KB');
+  H('環境'); const e = r.env;
+  L('UA', e.ua); L('WebGL renderer', e.glRenderer); L('WebGL vendor', e.glVendor); L('WebGL version', e.glVersion); L('XR', e.xr ? 'あり' : 'なし(デスクトップ)');
+  L('セッション', e.sessionMode || '-'); L('blend', e.blend || '-'); L('許可された機能', (e.features || []).join(',') || '-'); L('session.frameRate', e.frameRate || '-'); L('supportedFrameRates', (e.supportedFrameRates || []).join(',') || '-');
+  L('フレームバッファ', e.layer || '-'); L('フレームバッファ倍率', e.fbScale || '-'); L('フォービエーション', e.foveation === undefined ? '-' : e.foveation);
+  L('深度センシング', e.depthSensing === undefined ? '-' : (e.depthSensing ? '使用 ' + e.depthUsage + '/' + e.depthFormat : '未使用')); L('入力機器', e.inputs.join(' ; ') || '-'); L('ハンドトラッキング', e.handTracking ? 'あり' : 'なし');
+  L('マルチ', e.net.on ? '参加中 状態=' + e.net.status + ' 接続' + e.net.conn + ' 位置合わせ=' + ['未', '自動', '手動'][e.net.alignKind] + ' 共有診断=' + e.net.sharedDiag : '使用なし'); L('JSヒープ最大(MB)', e.heapMaxMB || '-'); L('最後のワールド', e.world); L('DPR', e.dpr); L('画面', e.screen);
+  H('エラー'); L('JSエラー合計', r.errors.total); L('window error', r.errors.window); L('unhandledrejection', r.errors.rejection); L('console.error', r.errors.console); L('frame内で捕捉', r.errors.frameCatch);
+  for (const s of r.errors.last) L('直近', s);
+  if (r.errors.frameLast) L('frame最後', r.errors.frameLast);
+  H('JSON'); o.push(JSON.stringify(r));
+  return o.join('\n');
+}
+function dgGripInput(leftOnly) {                               // 左グリップだけを 1.5 秒長押し = HUD パネルの開閉。両手のグリップ (終了メニュー) とは重ならない
+  if (!leftOnly) { diag.gripT0 = 0; diag.gripFired = false; return; }
+  const t = performance.now(); if (!diag.gripT0) diag.gripT0 = t;
+  if (t - diag.gripT0 >= 1500 && !diag.gripFired) { diag.gripFired = true; dgTogglePanel(); }
+}
+function dgTogglePanel() { diag.panel = !diag.panel; diag.drawT = 0; hud.hudInit = false; }
+/** HUD (512x256) に簡易パネルを描く。開いている間だけ updateHud の代わりに呼ばれる (約3Hz)。 */
+function dgDrawPanel(dt) {
+  diag.drawT -= dt; if (diag.drawT > 0) return; diag.drawT = 0.33;
+  const r = dgBuild(), t = r.total, x = hudCtx, wn = DG_WN[world.mrx ? 3 : world.id];
+  const col = r.verdict === '良好' ? '#8dffd8' : r.verdict === '注意' ? '#ffd479' : r.verdict === '問題あり' ? '#ff8a8a' : '#b8c6d6';
+  x.clearRect(0, 0, 512, 256); x.fillStyle = 'rgba(10,16,24,0.88)'; x.beginPath(); if (x.roundRect) x.roundRect(4, 4, 504, 248, 22); else x.rect(4, 4, 504, 248); x.fill();
+  x.strokeStyle = col; x.lineWidth = 3; x.stroke(); x.textBaseline = 'top';
+  x.fillStyle = col; fitText(x, '診断: ' + r.verdict + '　' + wn + '・目標' + r.targetFps + 'fps', 16, 10, 480, 26, 16, true);
+  x.fillStyle = '#e6eef7'; fitText(x, r.reasons.join(' / '), 16, 40, 480, 15, 10, false);
+  const cw = r.worlds[wn] || t, ph = vrPhotoState();
+  const ln = [
+    'FPS ' + t.fps + '　間隔 中央' + t.medMs + ' p95 ' + t.p95Ms + ' p99 ' + t.p99Ms + 'ms',
+    '落ち ' + t.latePct + '% (' + t.late + '/' + t.frames + ')　最長 ' + r.hitchMaxMs + 'ms',
+    'JS 中央' + t.cpuMedMs + ' p95 ' + t.cpuP95Ms + ' 最大' + t.cpuMaxMs + 'ms',
+    '描画 呼出' + t.calls + ' 三角' + (t.tris >= 1000 ? Math.round(t.tris / 1000) + 'k' : t.tris) + ' 画像' + t.textures + ' 形状' + t.geometries,
+    '今の世界 ' + cw.fps + 'fps p95 ' + cw.p95Ms + 'ms 落ち' + cw.latePct + '%',
+    '写真 空' + ph[0] + ' 地面' + ph[1] + ' 木' + ph[2] + ' 草' + ph[3] + '　エラー ' + r.errors.total,
+  ];
+  x.fillStyle = '#ffffff'; for (let i = 0; i < ln.length; i++) fitText(x, ln[i], 16, 66 + i * 26, 480, 19, 11, false);
+  x.fillStyle = '#8fa3b8'; fitText(x, '左グリップだけ1.5秒長押しで閉じる　終了後に全文レポート', 16, 228, 480, 14, 9, false);
+  hudTex.needsUpdate = true;
+}
+/** セッション終了の直前に呼ぶ: その時点の報告を確定して保存 (環境の値は xrSession が消える前に控える)。 */
+function dgFinish() {
+  try {
+    diag.envSnap = null; const e = dgEnv();
+    diag.envSnap = { xr: e.xr, sessionMode: e.sessionMode, blend: e.blend, features: e.features, frameRate: e.frameRate, supportedFrameRates: e.supportedFrameRates, layer: e.layer, foveation: e.foveation, depthSensing: e.depthSensing, depthUsage: e.depthUsage, depthFormat: e.depthFormat, fbScale: e.fbScale };
+    const r = dgBuild(); diag.last = { r, text: dgText(r) };
+    try { localStorage.setItem(DG_LS_KEY, JSON.stringify({ at: r.at, verdict: r.verdict, text: diag.last.text })); } catch (er) { /* ignore */ }
+  } catch (er) { diag.last = null; }
+  diag.panel = false; hud.hudInit = false;
+}
+function dgCardEl(tag, css, text) { const e = document.createElement(tag); if (css) e.style.cssText = css; if (text != null) e.textContent = text; return e; }
+/** 開始画面の「診断レポート」カード (textContent / textarea.value だけ。innerHTML は使わない)。 */
+function dgShowCard(text, verdict, title) {
+  if (diag.card) { diag.card.remove(); diag.card = null; }
+  const col = verdict === '良好' ? '#8dffd8' : verdict === '注意' ? '#ffd479' : verdict === '問題あり' ? '#ff8a8a' : '#b8c6d6';
+  const card = dgCardEl('section', 'position:fixed;left:8px;right:8px;bottom:8px;z-index:30;max-height:62vh;display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:14px;background:#0b0f14f2;border:2px solid ' + col + ';color:#e6eef7;font:14px/1.5 sans-serif;box-sizing:border-box');
+  card.id = 'diagCard';
+  const head = dgCardEl('div', 'display:flex;align-items:center;gap:8px;flex-wrap:wrap');
+  head.appendChild(dgCardEl('b', 'font-size:16px', '診断レポート'));
+  head.appendChild(dgCardEl('span', 'font-size:16px;font-weight:700;color:' + col, verdict));
+  head.appendChild(dgCardEl('span', 'font-size:12px;color:#9fb0c3;flex:1', title || ''));
+  const bs = 'appearance:none;border:0;border-radius:10px;padding:8px 14px;font-size:14px;font-weight:700;background:#38d39f;color:#06231a;cursor:pointer;width:auto';
+  const mk = (label, fn, sec) => { const b = dgCardEl('button', sec ? bs.replace('#38d39f', '#ffffff2a').replace('#06231a', '#fff') : bs, label); b.type = 'button'; b.addEventListener('click', fn); head.appendChild(b); return b; };
+  const ta = dgCardEl('textarea', 'flex:1;min-height:200px;width:100%;box-sizing:border-box;background:#05080c;color:#cfe0f2;border:1px solid #ffffff33;border-radius:8px;padding:8px;font:12px/1.45 monospace;resize:none');
+  ta.readOnly = true; ta.value = text; ta.setAttribute('aria-label', '診断レポート全文');
+  const st = dgCardEl('span', 'font-size:12px;color:#ffd479;min-width:3em');
+  mk('コピー', () => {
+    const fb = () => { try { ta.focus(); ta.select(); ta.setSelectionRange(0, ta.value.length); st.textContent = document.execCommand('copy') ? 'コピーしました' : '全選択しました。長押しでコピーしてください'; } catch (e) { st.textContent = '全選択しました。長押しでコピーしてください'; } };
+    try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => { st.textContent = 'コピーしました'; }, fb); else fb(); } catch (e) { fb(); }
+  });
+  const dl = (name, mime, body) => { try { const u = URL.createObjectURL(new Blob([body], { type: mime })), a = document.createElement('a'); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 4000); st.textContent = '保存しました (' + name + ')'; } catch (e) { st.textContent = '保存できませんでした'; } };
+  const stamp = () => new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  mk('保存', () => dl('mrdrone-diag-' + stamp() + '.txt', 'text/plain', text));
+  mk('保存(JSON)', () => { const i = text.lastIndexOf('\n■ JSON\n'); dl('mrdrone-diag-' + stamp() + '.json', 'application/json', i >= 0 ? text.slice(i + 8) : text); }, true);
+  mk('閉じる', () => { card.remove(); diag.card = null; }, true);
+  head.appendChild(st);
+  card.appendChild(head); card.appendChild(ta); document.body.appendChild(card); diag.card = card;
+}
+function dgShowLast() { if (diag.last) dgShowCard(diag.last.text, diag.last.r.verdict, diag.last.r.at.replace('T', ' ').slice(0, 19)); }
+if (DIAG) {                                                    // 読み込み時: 前回の報告があれば開始画面に出す
+  try { const s = JSON.parse(localStorage.getItem(DG_LS_KEY) || 'null'); if (s && typeof s.text === 'string') dgShowCard(s.text, String(s.verdict || ''), '前回の報告 ' + String(s.at || '').replace('T', ' ').slice(0, 19)); } catch (e) { /* ignore */ }
+}
+
 /** フレームループの最終防壁。three の XR ループは、コールバックが例外を投げると次の requestAnimationFrame を予約しない (WebGLAnimation.onAnimationFrame) ので、
  *  1回の例外でヘッドセットの映像が止まる。ここで必ず受け止め、VR中なら MR (パススルーが見える状態) へ戻し、描画だけは続ける。正常時は frameBody をそのまま呼ぶだけ。 */
 const frameErr = { n: 0, last: '' };
 function frame(time, xrFrame) {
+  if (DIAG) dgFrameBegin(time, xrFrame);
   try { frameBody(time, xrFrame); }
   catch (e) {
     frameErr.n++; frameErr.last = String(e && e.message || e).slice(0, 200);
     try { if (world.vr || fade.phase !== 0) vrFail(e); } catch (e2) { /* ignore */ }
     try { renderer.render(scene, camera); } catch (e2) { /* ignore */ }
   }
+  if (DIAG) dgFrameEnd();
 }
 function frameBody(time, xrFrame) {
   const now = time * 0.001;
@@ -7914,7 +8177,7 @@ function frameBody(time, xrFrame) {
   else if (ownScale !== 1) { ownScale = 1; drone.scale.setScalar(1); }   // MRへ戻った: 拡大を確実に戻す
   if (net.on) { try { netFrame(avg); } catch (e) { netPanic(); } }   // ルーム参加中のみ: 送信・他機の表示・音。失敗してもフレームループは止めない (ソロへ)
   desk.visible = !xr && (!world.vr || world.mrx);
-  hudMesh.visible = sim.hudOn && !rp.on;                       // 再生中は手元のHUDを隠す (再生パネルと重なるため)
+  hudMesh.visible = (sim.hudOn || diag.panel) && !rp.on;                       // 再生中は手元のHUDを隠す (再生パネルと重なるため)
   updateHud(dt); updateHudFloat();
   xitFrame();                                                // 終了メニュー: 握っている間の字幕・確認パネル (頭に固定)
   updateMonitor(dt);                                         // ドローン視点を (30Hz上限で) RTへ描く: メイン描画の前
@@ -8002,6 +8265,7 @@ async function startXR(roomName) {
   renderer.domElement.style.display = 'block';
   startEl.classList.add('hidden');
   placeHud();
+  if (DIAG) dgBegin(session);
   renderer.setAnimationLoop(frame);
   try {                                                      // リセンター (local-floor の原点・向きが変わる): VR中なら視点を作り直す (向いている方向を機首方向に取り直す)
     const rs0 = renderer.xr.getReferenceSpace();
@@ -8019,6 +8283,7 @@ async function startXR(roomName) {
 }
 
 function onXREnd() {
+  if (DIAG) dgFinish();                                      // ?diag: 報告を確定して保存 (セッション情報が消える前)
   netLeave(false);                                           // 退室 (bye を送ってから接続を閉じる)。他機・音・タグは即座に破棄
   xrSession = null;
   stopAudio();
@@ -8027,6 +8292,7 @@ function onXREnd() {
   resetWorld();
   hud.leftGrip = null; placeHud();
   uiSessionEnded();                                          // 開始画面へ戻る: 遊んだプレイ方法の説明画面 (「← 戻る」でメニューへ)
+  if (DIAG) dgShowLast();                                    // ?diag: 開始画面に「診断レポート」カード
 }
 let uiSessionEnded = () => { startEl.classList.remove('hidden'); btn.disabled = false; msgEl.textContent = 'セッションを終了しました。'; };   // boot が開始画面の本体に差し替える
 
@@ -9337,6 +9603,7 @@ if (DEBUG) {
     },
     unfreeze() { dbg.freeze = false; },
     drawCalls() { return renderer.info.render.calls; },
+    diag: { getReport() { return dgBuild(); }, getText() { return dgText(dgBuild()); }, reset() { dgReset(true); }, state: diag, finish: dgFinish, showLast: dgShowLast, togglePanel: dgTogglePanel },   // ?debug: 自己診断のテスト用ハンドル
     yawOf,
   };
 }
