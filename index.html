@@ -219,7 +219,7 @@
 <script type="module">
 import * as THREE from 'three';
 
-const APP_VERSION = 'v1.4';                                    // 開始画面に表示するビルド識別子
+const APP_VERSION = 'v1.5';                                    // 開始画面に表示するビルド識別子
 const DEBUG = new URLSearchParams(location.search).has('debug');
 const DIAG = DEBUG || new URLSearchParams(location.search).has('diag');   // ?diag (または ?debug): 自己診断 (フレーム間隔・JS時間・描画量・写真の読み込み・環境・エラー → 報告)。無ければ測定もリスナーも一切無い
 const NAT_SWAY_Q = new URLSearchParams(location.search).get('sway') === '1';   // ?sway=1: 自然の樹木の揺れ (頂点シェーダーの差し替え) を有効にする。既定は無効 (C.NAT_TREE_SWAY)
@@ -8320,13 +8320,13 @@ async function startXR(roomName) {
     if (session.visibilityState === 'visible' && audio.ctx && audio.ctx.state !== 'running') { try { audio.ctx.resume(); } catch (e) { /* ignore */ } }
     if (session.visibilityState !== 'visible') exSpeakStop();   // ヘッドセットを外した: 試験員の声を止める
   });
+  renderer.setAnimationLoop(frame);                         // setSession より前に登録する: three は sessionstart で window 側のループを止めるので、後から呼ぶと window ループが再開して XR 中に frame() が二重に呼ばれる
   try { await renderer.xr.setSession(session); }
   catch (err) { try { await session.end(); } catch (e) { /* ignore */ } throw err; }
   renderer.domElement.style.display = 'block';
   startEl.classList.add('hidden');
   placeHud();
   if (DIAG) dgBegin(session);
-  renderer.setAnimationLoop(frame);
   try {                                                      // リセンター (local-floor の原点・向きが変わる): VR中なら視点を作り直す (向いている方向を機首方向に取り直す)
     const rs0 = renderer.xr.getReferenceSpace();
     if (rs0 && typeof rs0.addEventListener === 'function') rs0.addEventListener('reset', () => { if (world.vr && !world.mrx) { rigS.init = false; rigS.keep = false; } if (world.mrx) mrxOnReset(); });   // MR試験: アンカーが無ければ配置し直し
