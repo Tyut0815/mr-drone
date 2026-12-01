@@ -9,7 +9,7 @@ import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
 import { serveDir } from './lib/server.mjs';
 import { launch, OUT_DIR } from './lib/browser.mjs';
-import { SCENARIOS } from './lib/scenarios.mjs';
+import { SCENARIOS, trajDev, PHYS_N } from './lib/scenarios.mjs';
 
 const QA_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(QA_DIR, '..', '..');
@@ -52,32 +52,52 @@ if (opt.ref) {
 }
 
 // ---------- 実行 ----------
-const browser = await launch();
+// 後始末: 例外・Ctrl+C でも Chrome とサーバーを残さない
+let browser = null;
+const cleanup = async () => {
+  for (const t of targets) if (t.server) { try { await t.server.close(); } catch { /* ignore */ } t.server = null; }
+  if (browser) { try { await browser.close(); } catch { /* ignore */ } browser = null; }
+};
+for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => { console.error(`\n${sig}: 中断します`); cleanup().finally(() => process.exit(130)); });
+
 const results = { cur: {}, ref: {} };
-const timings = {};
 const t00 = Date.now();
-for (const t of targets) t.server = await serveDir(t.root);
-for (const name of names) {
-  for (const t of targets) {              // 同じシナリオを cur → ref の順に連続で走らせる (負荷の揺らぎを揃える)
-    const t0 = Date.now();
-    const shotDir = path.join(OUT_DIR, 'shots', t.key);
-    process.stdout.write(`[${t.key}] ${name} ... `);
-    let r;
-    try {
-      r = await Promise.race([
-        SCENARIOS[name]({ browser, baseUrl: t.server.url, injectPath, shotDir, frames: opt.frames, minFrames: Math.min(80, opt.frames), capMs: opt.capSec * 1000 }),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('シナリオがタイムアウト (5分)')), 300000)),
-      ]);
-    } catch (e) {
-      r = { ok: false, failures: [`例外: ${String(e && e.message || e).split('\n')[0]}`], errors: null, metrics: {}, notes: [], shots: {} };
+const SCEN_TIMEOUT = 300000;
+try {
+  browser = await launch();
+  for (const t of targets) t.server = await serveDir(t.root);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    // 同じシナリオを cur と ref で連続して走らせる (負荷の揺らぎを揃える)。順番はシナリオごとに入れ替える
+    // (常に cur → ref だと、2番目の方がディスクキャッシュ・JIT の温まり・CPU の熱の影響を系統的に受ける)
+    const order = i % 2 === 0 ? targets : [...targets].reverse();
+    for (const t of order) {
+      const t0 = Date.now();
+      const shotDir = path.join(OUT_DIR, 'shots', t.key);
+      process.stdout.write(`[${t.key}] ${name} ... `);
+      const track = new Set();
+      let r, timer;
+      try {
+        r = await Promise.race([
+          SCENARIOS[name]({ browser, baseUrl: t.server.url, injectPath, shotDir, frames: opt.frames, minFrames: Math.min(80, opt.frames), capMs: opt.capSec * 1000, track, key: t.key }),
+          new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`シナリオがタイムアウト (${SCEN_TIMEOUT / 60000}分)`)), SCEN_TIMEOUT); }),
+        ]);
+      } catch (e) {
+        r = { ok: false, failures: [`例外: ${String(e && e.message || e).split('\n')[0]}`], errors: null, metrics: {}, notes: [], shots: {} };
+      } finally {
+        clearTimeout(timer);
+        // タイムアウトしたシナリオのページは裏で動き続けるので、ここで確実に閉じる (次のシナリオの計測を乱さない)
+        for (const c of track) await c.close().catch(() => {});
+      }
+      r.seconds = Math.round((Date.now() - t0) / 100) / 10;
+      r.order = order.indexOf(t);
+      results[t.key][name] = r;
+      console.log(`${r.ok ? 'OK' : 'FAIL'} (${r.seconds}s)${r.ok ? '' : ' - ' + r.failures.join(' / ')}`);
     }
-    r.seconds = Math.round((Date.now() - t0) / 100) / 10;
-    results[t.key][name] = r;
-    console.log(`${r.ok ? 'OK' : 'FAIL'} (${r.seconds}s)${r.ok ? '' : ' - ' + r.failures.join(' / ')}`);
   }
+} finally {
+  await cleanup();
 }
-for (const t of targets) await t.server.close();
-await browser.close();
 
 // ---------- スクリーンショット比較 ----------
 const readPng = (f) => PNG.sync.read(fs.readFileSync(f));
@@ -150,6 +170,34 @@ if (Object.keys(shotDiffs).length) {
   for (const [m, r] of Object.entries(shotDiffs)) md += `| ${m} | ${opt.ref ? fmt(r.diffPct) + (r.note ? ` (${r.note})` : '') + ' | ' + (r.diffPct == null ? '-' : r.diffPct > Math.max(5, 10 * Math.max(r.noiseCur || 0, r.noiseRef || 0)) ? '⚠ 見た目が大きく変化 (要目視)' : r.diffPct > Math.max(0.5, 5 * Math.max(r.noiseCur || 0, r.noiseRef || 0)) ? '小変化' : '同等') + ' | ' : ''}${fmt(r.noiseCur)} | ${opt.ref ? fmt(r.noiseRef) + ' | ' : ''}${r.diffPng || '-'} |\n`;
   md += `\nノイズ = 同一版・同一固定状態で 10 フレーム空けて撮った2枚の差 (雲・風・LED点滅などの時間変化)。差分%がノイズを大きく超えれば見た目が変わっている。\n`;
 }
+// ---------- 回帰チェック (二重ループ・地面・診断・決定性) ----------
+const rv = (k, n) => results[k][n];
+md += `\n## 回帰チェック\n\n### XRフレームの外での描画・シミュレーション (二重ループ)\n\n| シナリオ | 現在: XRフレーム / 外で描画 / 合間に sim 進行 | ${opt.ref ? 'ref: 同 | ' : ''}\n|---|---|${opt.ref ? '---|' : ''}\n`;
+const loopCell = (r) => (r && r.metrics.loopXrFrames != null ? `${r.metrics.loopXrFrames} / ${r.metrics.renderOutsideXr} / ${r.metrics.simOutsideXr}${r.metrics.renderOutsideXr || r.metrics.simOutsideXr ? ' **NG**' : ''}` : '-');
+for (const n of names) if (rv('cur', n) && rv('cur', n).metrics.loopXrFrames != null) md += `| ${n} | ${loopCell(rv('cur', n))} | ${opt.ref ? loopCell(rv('ref', n)) + ' | ' : ''}\n`;
+md += `\n### 地面が見えるか (VRワールド)\n\n| シナリオ | 現在: 地面 / 消した時の下側の変化% (ノイズ%) | ${opt.ref ? 'ref: 同 | ' : ''}\n|---|---|${opt.ref ? '---|' : ''}\n`;
+const gCell = (r) => (r && r.metrics.ground ? `${r.metrics.ground} / ${fmt(r.metrics.groundPixelPct)} (${fmt(r.metrics.groundNoisePct)})${r.failures.some((f) => /地面|描く順/.test(f)) ? ' **NG**' : ''}` : '-');
+for (const n of names) if (rv('cur', n) && rv('cur', n).metrics.ground) md += `| ${n} | ${gCell(rv('cur', n))} | ${opt.ref ? gCell(rv('ref', n)) + ' | ' : ''}\n`;
+if (rv('cur', 'diag')) {
+  const d = rv('cur', 'diag');
+  md += `\n### ?diag\n\n- 現在: ${d.ok ? 'PASS' : 'FAIL'} (判定 ${fmt(d.metrics.verdict)}・${fmt(d.metrics.frames)} フレーム・dupFrames ${fmt(d.metrics.dupFrames)}・?diag で増えるリスナー ${fmt(d.metrics.diagListeners)})${opt.ref ? `\n- ref: ${rv('ref', 'diag').ok ? 'PASS' : 'FAIL'}` : ''}\n`;
+}
+let physCmp = null;
+if (rv('cur', 'physics')) {
+  const c = rv('cur', 'physics');
+  md += `\n### 決定性 (MR 自動 → 手動, 固定 dt 1/72s × ${PHYS_N} XRフレーム, 乱数固定)\n\n- 現在: 同じ版の2回の差 位置 最大 ${fmt(c.metrics.selfDevM)}m / ヨー ${fmt(c.metrics.selfDevYaw)}rad → ${c.ok ? 'PASS' : '**FAIL**'}\n`;
+  if (opt.ref && rv('ref', 'physics')) {
+    const r = rv('ref', 'physics');
+    md += `- ref: 同じ版の2回の差 位置 最大 ${fmt(r.metrics.selfDevM)}m (${r.metrics.selfDevM === 0 && r.metrics.selfDevYaw === 0 ? '決定的' : r.metrics.selfDevM == null ? '比較できず' : '非決定的'}${r.ok ? '' : ' / ref は他の判定で FAIL'})\n`;
+    const a = c.data && c.data.traj, b = r.data && r.data.traj;
+    if (a && b) {
+      const all = trajDev(a, b), au = trajDev(a, b, 0, 300), ma = trajDev(a, b, 300);
+      physCmp = { pos: all.pos, yaw: all.yaw, autoPos: au.pos, manualPos: ma.pos, at: all.at };
+      md += `- 参考 (判定なし): 現在 vs ref の軌跡の差 位置 最大 ${all.pos.toFixed(3)}m (自動区間 ${au.pos.toFixed(3)} / 手動区間 ${ma.pos.toFixed(3)}), ヨー最大 ${all.yaw.toFixed(3)}rad。二重ループの修正などでシミュレーションの進み方が変わると差が出る\n`;
+    }
+  }
+}
+
 md += `\n## エラー詳細\n\n`;
 for (const t of targets) for (const n of names) {
   const r = results[t.key][n];
@@ -162,7 +210,7 @@ for (const n of names) if (cur[n].notes.length) md += `**${n}**\n${cur[n].notes.
 fs.writeFileSync(path.join(OUT_DIR, 'report.md'), md);
 fs.writeFileSync(path.join(OUT_DIR, 'report.json'), JSON.stringify({
   generated: new Date().toISOString(), ref: opt.ref, frames: opt.frames, targets: targets.map((t) => ({ key: t.key, label: t.label })),
-  results, perf: perfRows, shotDiffs, summary: { failed: failed.map(([n]) => n), refFailed: refFailed.map(([n]) => n), worse: worse.map((r) => `${r.scenario}:${r.metric}`) },
+  results, perf: perfRows, shotDiffs, physCmp, summary: { failed: failed.map(([n]) => n), refFailed: refFailed.map(([n]) => n), worse: worse.map((r) => `${r.scenario}:${r.metric}`) },
 }, null, 2));
 
 console.log(`\nレポート: ${path.relative(process.cwd(), path.join(OUT_DIR, 'report.md'))}`);

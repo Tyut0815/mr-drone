@@ -23,10 +23,12 @@ export function serveDir(root) {
       res.end(data);
     });
   });
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    srv.once('error', reject);
     srv.listen(0, '127.0.0.1', () => resolve({
       url: `http://127.0.0.1:${srv.address().port}`,
-      close: () => new Promise((r) => srv.close(r)),
+      // keep-alive の接続が残っていると close() が終わらないので、全接続を切ってから閉じる
+      close: () => new Promise((r) => { srv.close(() => r()); if (srv.closeAllConnections) srv.closeAllConnections(); }),
     }));
   });
 }
