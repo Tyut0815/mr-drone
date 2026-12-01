@@ -8155,6 +8155,9 @@ function frame(time, xrFrame) {
   if (DIAG) dgFrameEnd();
 }
 function frameBody(time, xrFrame) {
+  // XR中にXRFrame無しで来た呼び出し (window側のrAF) は捨てる。three r170 は sessionstart で window ループを止めるが、
+  // startXR 内の setAnimationLoop(frame) がそれを再開させるため、XR中に2系統目のループが走り、時刻基準の違う dt でシミュレーションと描画が二重に進む。
+  if (!xrFrame && renderer.xr.isPresenting) return;
   const now = time * 0.001;
   const dt = clamp(now - lastT, 0, 0.05); lastT = now;
   if (spec.on) { try { specFrame(dt, performance.now()); } catch (e) { net.errN++; } renderer.render(scene, camera); return; }   // PC観戦モード: 自機なし。更新が失敗しても描画は続ける
