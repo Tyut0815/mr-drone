@@ -1039,6 +1039,7 @@ function stepSimBody(dt) {
 }
 
 function toggleFlight() {
+  if (fade.phase !== 0) return;                              // 暗転中 (自然へ入る時は写真待ちで最大 4 秒) は離着陸・始動を受け付けない: 真っ暗な間に離陸・試行が始まらない
   autoTakeoffDone = true;
   if (world.ex) { exArmToggle(); return; }                   // 試験場: B = 始動/停止 (浮上はスロットル、着陸は降下して接地)
   if (sim.state === ST_LANDED) {
@@ -1048,7 +1049,7 @@ function toggleFlight() {
   } else if (sim.state === ST_LANDING) sim.state = ST_FLYING;
   else sim.state = ST_LANDING;
 }
-function toggleMode() { if (world.ex) { exDemoToggle(); return; } if (world.vr && !nat.hold && sim.mode === MODE_MANUAL) { natNote('位置安定OFF中は自動飛行不可'); return; } sim.mode = sim.mode === MODE_AUTO ? MODE_MANUAL : MODE_AUTO; if (sim.mode === MODE_AUTO) { auto.phase = 1; auto.until = sim.t + 0.3; } }
+function toggleMode() { if (fade.phase !== 0) return; if (world.ex) { exDemoToggle(); return; } if (world.vr && !nat.hold && sim.mode === MODE_MANUAL) { natNote('位置安定OFF中は自動飛行不可'); return; } sim.mode = sim.mode === MODE_AUTO ? MODE_MANUAL : MODE_AUTO; if (sim.mode === MODE_AUTO) { auto.phase = 1; auto.until = sim.t + 0.3; } }
 function toggleHud() { sim.hudOn = !sim.hudOn; }
 
 /* =====================================================================
@@ -2046,6 +2047,7 @@ function vrPhotoLoad() {
 /** グループ g が使えない (取得・展開・GPU への転送の失敗): 記録して、そのグループは従来の見た目のまま。木の写真板なら、従来の低ポリの木に樹皮・葉の写真を貼る予備へ (1 回だけ)。 */
 function vrPhotoFail(g, e) {
   vrPhoto.err.push(g + ': ' + (e && e.message || e)); vrPhoto.failed[g] = true; if (DIAG) dgAsset(g, 'fail', e && e.message || e);
+  if (vrw.ph[g] === 1) vrw.ph[g] = 0;                          // 差し替えの途中で失敗: 「差し替え中」のまま残さない (木の写真板なら予備の樹皮・葉へ進める / 暗転の写真待ちが終わらなくならない)
   const q = vrPhoto.queue; for (let i = q.length - 1; i >= 0; i--) if (q[i].g === g) q.splice(i, 1);   // (同じグループの残りの画像は送らない)
   if (g === 'imp' && vrPhoto.state === 1 && vrPhoto.run) { vrPhoto.state = 2; vrPhoto.run('trees'); }
 }
@@ -2111,6 +2113,12 @@ function vrPhotoPending() {
   for (const g of ['sky', 'ground', 'cards']) if (p[g] !== 2 && !f[g]) return true;
   return !nat.sway.on && p.imp !== 2 && p.trees !== 2 && !(f.imp && f.trees);
 }
+/** 自然へ入った暗転の写真待ち: まだ真っ暗のままにするか。上限を過ぎたら以後の入室の待ちは 1 秒まで (届かない素材のために毎回 4 秒待たせない)。 */
+function vrPhotoWaitBlack() {
+  if (!(fade.wait > 0) || world.id !== 1 || !vrPhotoPending()) return false;
+  if (performance.now() < fade.wait) return true;
+  vrPhoto.waitOut = true; fade.wait = 0; return false;
+}
 function vrPhotoLine() { const t = vrPhotoState(); return '写真: 空' + t[0] + ' 地面' + t[1] + ' 木' + t[2] + ' 草' + t[3]; }
 /** 世界ができていれば、グループ g の材質を写真用へ差し替える (1回だけ)。自然の世界が見えている時は、先に裏でコンパイルしてから差し替える (その間は従来の見た目)。 */
 function vrPhotoUpgrade(g) {
@@ -2134,7 +2142,7 @@ function vrPhotoUpgrade(g) {
   };
   let par = false; try { par = typeof renderer.compileAsync === 'function' && renderer.extensions.has('KHR_parallel_shader_compile'); } catch (e) { par = false; }
   if (vrw.group.visible && par) {                              // (拡張が無い端末では compileAsync も同期でコンパイルするだけなので、そのまま差し替える)
-    let fin = false; const f = () => { if (!fin) { fin = true; done(); } };
+    let fin = false; const f = () => { if (!fin) { fin = true; try { done(); } catch (e) { vrPhotoFail(g, e); } } };
     try {
       const tmp = new THREE.Scene();
       for (const [mesh, mat, geo] of sw) { const p = mesh.clone(); p.material = mat; if (geo) p.geometry = geo; tmp.add(p); }
@@ -2963,10 +2971,10 @@ function vrFadeStep(dt) {
     if (fade.t >= 1 && fade.black++ >= 1) {                   // 真っ暗のフレームを1枚描き終えた: 世界/視点を切り替える
       let ok = true;
       try { if (fade.kind === 1) applyWorld(fade.arg); else if (fade.kind === 3) exSetItem(fade.arg); else { world.cam = world.cam === 0 ? 1 : 0; rigS.init = false; rigS.keep = false; rigS.vig = 0; } } catch (e) { ok = false; vrFail(e); }
-      if (ok) { fade.phase = 2; fade.t = 0; fade.hold = 3; fade.wait = fade.kind === 1 && world.id === 1 && vrPhotoPending() ? performance.now() + C.VR_PHOTO_WAIT_S * 1000 : 0; }  // 失敗時は vrFail がフェードを破棄済み (MRが見える状態)
+      if (ok) { fade.phase = 2; fade.t = 0; fade.hold = 3; fade.wait = fade.kind === 1 && world.id === 1 && vrPhotoPending() ? performance.now() + (vrPhoto.waitOut ? 1 : C.VR_PHOTO_WAIT_S) * 1000 : 0; }  // 失敗時は vrFail がフェードを破棄済み (MRが見える状態)
     }
   } else if (fade.hold > 0) { fade.hold--; fade.a = 1; }       // 切替直後の重いフレームは真っ暗のまま
-  else if (fade.wait > 0 && world.id === 1 && performance.now() < fade.wait && vrPhotoPending()) fade.a = 1;   // 自然: 写真がそろうまで真っ暗のまま (natFrame が 1 フレーム 1 枚ずつ GPU へ送る)。明けてから低ポリの木・雲・空が写真へ切り替わる (ちらつき・転送の引っかかりが見える) のを防ぐ
+  else if (vrPhotoWaitBlack()) fade.a = 1;                     // 自然: 写真がそろうまで真っ暗のまま (natFrame が 1 フレーム 1 枚ずつ GPU へ送る)。明けてから低ポリの木・雲・空が写真へ切り替わる (ちらつき・転送の引っかかりが見える) のを防ぐ
   else {
     fade.t += dt / C.VR_FADE_S;
     fade.a = Math.max(0, 1 - fade.t);
@@ -6821,7 +6829,7 @@ const RP_STAGES = [
     for (let i = a; i <= b; i += step) pts.push(rp.idl[i * 4], rp.idl[i * 4 + 1], rp.idl[i * 4 + 2]);
     if (pts.length < 6) { const q = pts.length ? pts.slice(0, 3) : [0, 0, 0]; pts.length = 0; pts.push(q[0], q[1], q[2], q[0] + 1e-3, q[1], q[2]); }
     const ig = track(rpRibGeo([{ p: new Float32Array(pts), c: [0.81, 0.91, 1] }]));
-    rp.ideal = new THREE.Mesh(ig, track(rpRibMat(0.025, 0.0022, 0.3, 0.85))); rp.ideal.frustumCulled = false; rp.ideal.name = 'rpIdeal'; rp.ideal.renderOrder = 1; rp.root.add(rp.ideal);
+    rp.ideal = new THREE.Mesh(ig, track(rpRibMat(0.025, 0.0022, 0.3, 0.85))); rp.ideal.frustumCulled = false; rp.ideal.name = 'rpIdeal'; rp.ideal.renderOrder = 3;   // (3: 試験場で機体の影 2.9 より上) rp.root.add(rp.ideal);
     // 遠くの幽霊の輪 (MR試験の補助表示と同じ形): 目から MRX_FAR_M を超えたら 見かけの大きさ一定で囲む
     const far = new THREE.Mesh(track(new THREE.RingGeometry(0.86, 1, 40)), track(new THREE.MeshBasicMaterial({ color: 0x55f0ff, transparent: true, opacity: 0, depthTest: false, depthWrite: false, fog: false, toneMapped: false })));
     const farB = new THREE.Mesh(track(new THREE.RingGeometry(0.8, 1.06, 40)), track(new THREE.MeshBasicMaterial({ color: 0x06202a, transparent: true, opacity: 0, depthTest: false, depthWrite: false, fog: false, toneMapped: false })));
@@ -8185,7 +8193,9 @@ function frameBody(time, xrFrame) {
   if (spec.on) { try { specFrame(dt, performance.now()); } catch (e) { net.errN++; } renderer.render(scene, camera); return; }   // PC観戦モード: 自機なし。更新が失敗しても描画は続ける
   const xr = renderer.xr.isPresenting;
   frameDt = dt;
-  const xrVis = !xrSession || xrSession.visibilityState === 'visible';   // Quest のシステムメニュー = 'visible-blurred' / ヘッドセットを外す = 'hidden'。この間は入力ソースが消える → 「コントローラー無し(ハンドトラッキング)」と誤認して AUTO・自動離陸しないよう、入力処理とシミュレーションを止める (描画は続ける)
+  const xrVis = !xrSession || xrSession.visibilityState === 'visible';
+  if (!xrVis) xrHidAt = performance.now();
+  const xrBack = performance.now() - xrHidAt < 1000;          // 表示に戻った直後 1 秒: コントローラーが入力ソースに戻るのが表示より遅れても「コントローラー無し」と誤認しない   // Quest のシステムメニュー = 'visible-blurred' / ヘッドセットを外す = 'hidden'。この間は入力ソースが消える → 「コントローラー無し(ハンドトラッキング)」と誤認して AUTO・自動離陸しないよう、入力処理とシミュレーションを止める (描画は続ける)
 
   // --- 入力・頭位置・平面 ---
   if (xr) {
@@ -8200,7 +8210,9 @@ function frameBody(time, xrFrame) {
     head.pos.set(0, 1.6, 0); head.quat.identity(); head.fwd.set(0, 0, -1); head.fwdH.set(0, 0, -1); head.valid = true;
   }
   if (!placed && head.valid) placeDroneInitial();
-  if (xr && !xrVis) noCtrlT = 0;                             // 非表示中: モード・位置安定・自動離陸タイマーは今の状態のまま据え置く
+  if (xr && !xrVis) {                                        // 非表示中: モード・位置安定・自動離陸タイマーは今の状態のまま据え置く。スティック等のアナログ入力は中立へ (読んでいないので最後の値が残り、MR試験のコース配置・再生のシークが動き続けるのを防ぐ。prevBtn は触らない)
+    noCtrlT = 0; input.lx = input.ly = input.rx = input.ry = 0; input.recall = false; mrx.rsx = mrx.rsy = 0; mrx.grip = false; rec.rs.x = 0;
+  } else if (xr && (xrBack || fade.phase !== 0)) noCtrlT = 0;   // 表示に戻った直後・暗転中: コントローラー無しの判定 (AUTO 固定・自動離陸) を保留
   else if (xr && !input.hasController && world.ex) noCtrlT = 0;   // 試験場: コントローラーを見失っても AUTO (= お手本飛行) にしない。スティックは中立のまま (位置安定ONならその場で静止、OFFなら惰性と風で流れる)。試行はそのまま続く
   else if (xr && !input.hasController) {
     if (world.vr && !world.ex && !nat.hold) natSetHold(true);   // 自然で位置安定OFFのままコントローラーを置いた: ハンドトラッキングはAUTO固定なので位置安定ONへ戻す
@@ -8270,6 +8282,7 @@ function frameBody(time, xrFrame) {
   renderer.render(scene, camera);
 }
 let acc = 0;
+let xrHidAt = -1e9;                                          // XR セッションが最後に非表示 (visible-blurred / hidden) だった時刻 [ms]
 
 /* =====================================================================
  * 18. セッション管理
@@ -8738,7 +8751,7 @@ function netStartPeer(peer, slot, gen) {
     else { vrHomeFor(slot, world.home); world.home.y = vrGroundMax(world.home.x, world.home.z); }
   }
   peer.on('connection', (c) => { try { if (net.peer === peer) netOnIncoming(c); else c.close(); } catch (e) { /* ignore */ } });
-  peer.on('open', () => { if (net.peer === peer) { net.reconnectN = 0; if (net.status === 'reconnecting') netSetStatus('ready'); netRescan(); } });   // シグナリング再接続後: 切れていた間に見失った相手を探し直す
+  peer.on('open', () => { if (net.peer === peer) { net.reconnectN = 0; net.reconnectAt = 0; if (net.status === 'reconnecting') netSetStatus('ready'); netRescan(); } });   // シグナリング再接続後: 切れていた間に見失った相手を探し直す
   peer.on('disconnected', () => { if (net.peer === peer) { netSetStatus('reconnecting'); net.reconnectAt = Math.max(net.reconnectAt, performance.now() + 500); } });   // (max: netTick が失敗のたびに伸ばす指数バックオフを毎回 0.5 秒へ巻き戻さない) P2Pは生きたまま。シグナリングだけ再接続
   peer.on('close', () => { if (net.peer === peer && gen === net.gen) netFail(gen, 'ルーム接続が切れました。1人で飛行します', 'ルーム接続が切れました', true); });
   // ('error' は tryPeer で登録済みのハンドラが netOnPeerError へ渡す)
