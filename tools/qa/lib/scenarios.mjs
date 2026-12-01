@@ -2,6 +2,7 @@
 //   ctx = { browser, baseUrl, injectPath, shotDir, frames, minFrames, capMs, track, key }
 //   result = { ok, failures: [string], errors: {console, pageErrors, frameErr, blocked, counts}, metrics: {...}, notes: [string], shots: {name: path}, data?: {...} }
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
@@ -489,6 +490,232 @@ async function physics(ctx) {
   return finish(res);
 }
 
+
+// ---------------------------------------------------------------- soak: ワールド切替・セッション再入場の繰り返しで増え続けるものが無いか
+/** 自然の写真素材が揃うまで待つ (初回の読み込みを後の計測に混ぜないため)。vrPhotoLine が無い版は何もしない */
+async function waitNaturePhotos(page, timeout = 45000) {
+  const has = await page.evaluate(() => typeof window.__drone.vrPhotoLine === 'function');
+  if (!has) return { ok: true, line: 'n/a' };
+  const ok = await page.waitForFunction(() => { const l = window.__drone.vrPhotoLine(); return l && !/…|✗|×/.test(l); }, null, { polling: 200, timeout }).then(() => true, () => false);
+  return { ok, line: await page.evaluate(() => window.__drone.vrPhotoLine()) };
+}
+/** listeners を CDP で数える (window と document) */
+async function targetListeners(cdp, expr) {
+  const { result } = await cdp.send('Runtime.evaluate', { expression: expr });
+  const { listeners } = await cdp.send('DOMDebugger.getEventListeners', { objectId: result.objectId });
+  const m = {}; for (const l of listeners) m[l.type] = (m[l.type] || 0) + 1;
+  await cdp.send('Runtime.releaseObject', { objectId: result.objectId }).catch(() => {});
+  return m;
+}
+const sumVals = (m) => Object.values(m).reduce((a, b) => a + b, 0);
+/** リソースのスナップショット: three の geometries/textures/programs・シーンの Object3D 数・リスナー・タイマー・GC 後のJSヒープ・AudioContext */
+async function snapshot(page) {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const wl = await targetListeners(cdp, 'window'), dl = await targetListeners(cdp, 'document');
+    await cdp.send('HeapProfiler.enable').catch(() => {});
+    await cdp.send('HeapProfiler.collectGarbage'); await cdp.send('HeapProfiler.collectGarbage');
+    const heap = await cdp.send('Runtime.getHeapUsage');
+    const p = await page.evaluate(() => {
+      const d = window.__drone, i = d.renderer.info; let obj = 0; d.scene.traverse(() => { obj++; });
+      const t = window.__qaTimers;
+      return { geo: i.memory.geometries, tex: i.memory.textures, prog: i.programs ? i.programs.length : null, obj, ivs: t ? t.intervals() : null, tos: t ? t.timeouts() : null, audio: d.audio && d.audio.ctx ? d.audio.ctx.state : 'none', world: d.world.id };
+    });
+    return { ...p, heapMB: round(heap.usedSize / 1048576, 2), wl: sumVals(wl), dl: sumVals(dl), wlT: wl, dlT: dl };
+  } finally { await cdp.detach().catch(() => {}); }
+}
+/** 2つのスナップショットの差 (増えたら失敗にするカウンタ)。戻り値: 増えたものの説明の配列 */
+function snapGrowth(a, b) {
+  const g = [];
+  for (const [k, label] of [['geo', 'geometries'], ['tex', 'textures'], ['prog', 'programs'], ['obj', 'シーンの Object3D'], ['ivs', '生きている setInterval'], ['wl', 'window リスナー'], ['dl', 'document リスナー']]) {
+    if (a[k] != null && b[k] != null && b[k] > a[k]) g.push(`${label} ${a[k]} → ${b[k]} (+${b[k] - a[k]})`);
+  }
+  for (const [tag, ka] of [['window', 'wlT'], ['document', 'dlT']]) for (const t of new Set([...Object.keys(a[ka]), ...Object.keys(b[ka])])) { const x = a[ka][t] || 0, y = b[ka][t] || 0; if (y > x) g.push(`${tag} の ${t} リスナー ${x} → ${y}`); }
+  return g;
+}
+const snapLine = (s) => `geo=${s.geo} tex=${s.tex} prog=${s.prog} obj=${s.obj} setInterval=${s.ivs} setTimeout待ち=${s.tos} win/doc リスナー=${s.wl}/${s.dl} heap=${s.heapMB}MB audio=${s.audio}`;
+function putSnap(res, tag, s) { for (const [k, v] of Object.entries({ geo: s.geo, tex: s.tex, prog: s.prog, obj: s.obj, ivs: s.ivs, tos: s.tos, wl: s.wl, dl: s.dl, heapMB: s.heapMB, audio: s.audio })) res.metrics[`${tag}_${k}`] = v; }
+/** 開始画面から開始: 説明画面 (#btn) が出ていればそのボタン、メニューが出ていればカードから */
+async function startAgain(page, mode) {
+  // ?debug は ?diag も有効にするので、セッション終了後は診断レポートカード (#diagCard) が開始ボタンに被さる: 「閉じる」で閉じてから押す
+  await page.evaluate(() => { const c = document.getElementById('diagCard'); const b = c && Array.from(c.querySelectorAll('button')).find((x) => x.textContent === '閉じる'); if (b) b.click(); });
+  if (await page.isVisible('#btn').catch(() => false)) { await page.waitForSelector('#btn:not([disabled])', { timeout: 10000 }); await page.click('#btn'); }
+  else await startViaUi(page, mode);
+}
+
+async function soak(ctx) {
+  const res = newResult();
+  return withPage(ctx, res, openApp, async (q) => {
+    const { page } = q;
+    const has = await page.evaluate(() => ({ next: Array.isArray(window.__drone.WORLD_NEXT), t: !!window.__qaTimers }));
+    if (!has.next) throw new Error('WORLD_NEXT が公開されていない');
+    await startViaUi(page, 'mr');
+    await waitReady(page, 0);
+    await waitFrames(page, 20);
+    // --- Phase A: ワールド一周 (MR → MR試験 → 自然 → 試験場 → MR) ---
+    const cycle = async (first) => {
+      for (let i = 0; i < 4; i++) {
+        const from = await page.evaluate(() => window.__drone.world.id);
+        const to = await page.evaluate(() => window.__drone.WORLD_NEXT[window.__drone.world.id]);
+        const ok = await page.evaluate((t) => window.__drone.vrRequestWorld(t), to);
+        if (!ok) throw new Error(`vrRequestWorld(${to}) が拒否された (from ${from})`);
+        await waitReady(page, to).catch((e) => { throw new Error(`ワールド ${from} → ${to} に入れない: ${firstLine(e)}`); });
+        if (first && to === 1) { const ph = await waitNaturePhotos(page); if (!ph.ok) res.failures.push(`写真素材が揃わない: ${ph.line}`); }
+        await waitFrames(page, 20);
+      }
+    };
+    // 一周目 (W1) は初回の生成・コンパイル。自然の2回目の訪問で programs が +2 増える (写真素材の材質の遅延コンパイル。3周目以降は増えない) ことを実測したので、
+    // 二周目の後を S1、四周目の後を S3 (= S1 から2周増やした後) とする。W1 → S1 の増加は note に出す (失敗にはしない)
+    await cycle(true);
+    const W1 = await snapshot(page);
+    await cycle(false);
+    const S1 = await snapshot(page);
+    await cycle(false); await cycle(false);
+    const S3 = await snapshot(page);
+    putSnap(res, 'a0', W1);
+    { const g0 = snapGrowth(W1, S1); if (g0.length) res.notes.push(`ウォームアップ (一周目の後 → 二周目の後) の増加 (有限, 判定には含めない): ${g0.join(' / ')}`); }
+    putSnap(res, 'a1', S1); putSnap(res, 'a3', S3);
+    res.notes.push(`Phase A (ワールド一周を 計4回: S1=二周目の後 / S3=四周目の後): W1 ${snapLine(W1)}`);
+    res.notes.push(`Phase A: S1 ${snapLine(S1)}`);
+    res.notes.push(`Phase A: S3 ${snapLine(S3)}`);
+    const gA = snapGrowth(S1, S3);
+    if (gA.length) res.failures.push(`Phase A (二周目の後 S1 → 四周目の後 S3) で増加: ${gA.join(' / ')}`);
+    const hd = S3.heapMB - S1.heapMB, hp = hd / S1.heapMB;
+    res.metrics.a_heapDeltaMB = round(hd, 2);
+    if (hd > 8 || hp > 0.15) res.notes.push(`注意 (警告のみ): JSヒープ増加 ${S1.heapMB} → ${S3.heapMB} MB (+${hd.toFixed(2)}MB, +${(hp * 100).toFixed(1)}%)。GC のゆらぎの可能性`);
+    else res.notes.push(`JSヒープ ${S1.heapMB} → ${S3.heapMB} MB (+${hd.toFixed(2)}MB, +${(hp * 100).toFixed(1)}%) 閾値内`);
+    if (S3.tos > S1.tos) res.notes.push(`参考: 未発火の setTimeout ${S1.tos} → ${S3.tos}`);
+
+    // --- Phase B: セッションの終了 → 再開始 ×3 (各セッションで自然に1回入る) ---
+    let Sb1 = null, Sb3 = null;
+    const loopFails = [];
+    for (let k = 1; k <= 3; k++) {
+      if (k > 1) {
+        await startAgain(page, 'mr');
+        await waitReady(page, 0).catch((e) => { throw new Error(`セッション${k}: MR に入れない: ${firstLine(e)}`); });
+      }
+      await page.evaluate(() => window.__qaLoopReset());
+      await waitFrames(page, 20);
+      for (const w of [1, 0]) {
+        const ok = await page.evaluate((t) => window.__drone.vrRequestWorld(t), w);
+        if (!ok) throw new Error(`セッション${k}: vrRequestWorld(${w}) が拒否された`);
+        await waitReady(page, w).catch((e) => { throw new Error(`セッション${k}: ワールド ${w} に入れない: ${firstLine(e)}`); });
+        await waitFrames(page, 20);
+      }
+      const before = res.failures.length;
+      await loopCheck(page, res, `セッション${k}`);
+      loopFails.push(...res.failures.slice(before));
+      res.metrics[`b${k}_renderOut`] = res.metrics.renderOutsideXr; res.metrics[`b${k}_simOut`] = res.metrics.simOutsideXr; res.metrics[`b${k}_xrFrames`] = res.metrics.loopXrFrames;
+      await endSession(page);
+      await sleep(300);
+      if (k === 1) Sb1 = await snapshot(page);
+      if (k === 3) Sb3 = await snapshot(page);
+    }
+    putSnap(res, 'b1', Sb1); putSnap(res, 'b3', Sb3);
+    res.notes.push(`Phase B (開始画面で計測): S_b1 ${snapLine(Sb1)}`);
+    res.notes.push(`Phase B: S_b3 ${snapLine(Sb3)}`);
+    const gB = snapGrowth(Sb1, Sb3);
+    if (gB.length) res.failures.push(`Phase B (1回目のセッション終了後 → 3回目の終了後) で増加: ${gB.join(' / ')}`);
+    const hdB = Sb3.heapMB - Sb1.heapMB, hpB = hdB / Sb1.heapMB;
+    res.metrics.b_heapDeltaMB = round(hdB, 2);
+    if (hdB > 8 || hpB > 0.15) res.notes.push(`注意 (警告のみ): Phase B の JSヒープ ${Sb1.heapMB} → ${Sb3.heapMB} MB (+${hdB.toFixed(2)}MB, +${(hpB * 100).toFixed(1)}%)`);
+    else res.notes.push(`Phase B の JSヒープ ${Sb1.heapMB} → ${Sb3.heapMB} MB (+${hdB.toFixed(2)}MB, +${(hpB * 100).toFixed(1)}%) 閾値内`);
+    if (Sb3.tos > Sb1.tos) res.notes.push(`参考: Phase B の未発火 setTimeout ${Sb1.tos} → ${Sb3.tos}`);
+    res.notes.push(`二重ループ (各セッション, XRフレーム/外で描画/合間に sim 進行): ${[1, 2, 3].map((k) => `${res.metrics[`b${k}_xrFrames`]}/${res.metrics[`b${k}_renderOut`]}/${res.metrics[`b${k}_simOut`]}`).join(' , ')}${loopFails.length ? ' → NG' : ''}`);
+  });
+}
+
+// ---------------------------------------------------------------- natdet: 自然ワールドの決定性 (別ページ2つで同じ地形・木・岩になるか) + geometry の内訳
+/** ページ内で指紋の材料を作る。{ terrain, ground, objects, geoms } それぞれ文字列/数の配列 */
+function natCollect() {
+  const d = window.__drone, T = d.THREE, S = d.C.VR_SIZE, half = S / 2, N = 40, r4 = (v) => Math.round(v * 1e4) / 1e4;
+  const terrain = [], ground = [];
+  for (let iz = 0; iz <= N; iz++) for (let ix = 0; ix <= N; ix++) { const x = -half + S * ix / N, z = -half + S * iz / N; terrain.push(r4(d.terrainHeight(x, z))); ground.push(r4(d.vrGround(x, z))); }
+  const fnv = (arr) => { let h = 2166136261 >>> 0; for (let i = 0; i < arr.length; i++) { h ^= Math.round(arr[i] * 1e4) | 0; h = Math.imul(h, 16777619) >>> 0; } return h.toString(16); };
+  const objects = [];
+  const walk = (o, path) => {
+    const nm = path + '/' + (o.name || o.type);
+    if (o.isMesh || o.isPoints || o.isLine) {
+      const g = o.geometry, pa = g && g.attributes && g.attributes.position;
+      const e = { n: nm, t: o.type, pos: [r4(o.position.x), r4(o.position.y), r4(o.position.z)], sc: [r4(o.scale.x), r4(o.scale.y), r4(o.scale.z)], vis: o.visible, v: pa ? pa.count : 0, idx: g && g.index ? g.index.count : 0 };
+      if (pa) { const a = pa.array, st = Math.max(1, Math.floor(pa.count / 4)) * pa.itemSize; e.s = []; for (let i = 0; i < 4 && i * st < a.length; i++) e.s.push(r4(a[i * st]), r4(a[i * st + 1]), r4(a[i * st + 2])); e.ph = fnv(a); }
+      if (/vrSocks|Cloud|cloud/.test(nm)) { e.dyn = true; delete e.ih; }   // 風・時間で毎フレーム動くもの (吹き流し・雲) は位置/行列を指紋に入れない
+      if (o.isInstancedMesh && !e.dyn) { e.cnt = o.count; e.ih = fnv(o.instanceMatrix.array.subarray(0, o.count * 16)); e.i0 = Array.from(o.instanceMatrix.array.subarray(0, 16)).map(r4); }
+      objects.push(e);
+    } else if (o.isObject3D && o.children.length === 0 && o.parent !== d.scene) objects.push({ n: nm, t: o.type, pos: [r4(o.position.x), r4(o.position.y), r4(o.position.z)] });
+    for (const c of o.children) walk(c, nm);
+  };
+  walk(d.vrw.group, '');
+  // 高さ配列そのもの・木の配列
+  const vw = d.vrw;
+  const extra = { heights: vw.heights ? fnv(vw.heights) : null, nTree: vw.nTree, tx: vw.tx ? fnv(vw.tx.subarray(0, vw.nTree)) : null, tz: vw.tz ? fnv(vw.tz.subarray(0, vw.nTree)) : null, th: vw.th ? fnv(vw.th.subarray(0, vw.nTree)) : null };
+  // geometry の内訳: シーン内 (親が全て visible) のメッシュが参照する geometry を uuid で一意に
+  const seen = new Map();
+  const vis = (o) => { for (let p = o; p; p = p.parent) if (!p.visible) return false; return true; };
+  d.scene.traverse((o) => {
+    if (!(o.isMesh || o.isPoints || o.isLine) || !o.geometry) return;
+    const g = o.geometry; if (seen.has(g.uuid)) { if (vis(o)) seen.get(g.uuid).vis = true; return; }
+    const pa = g.attributes.position;
+    seen.set(g.uuid, { name: o.name || g.name || '', gt: g.type, mt: o.type + (o.isInstancedMesh ? `×${o.count}` : ''), v: pa ? pa.count : 0, idx: g.index ? g.index.count : 0, vis: vis(o) });
+  });
+  const geoms = Array.from(seen.values()).sort((a, b) => (a.name + a.gt + a.mt).localeCompare(b.name + b.gt + b.mt) || a.v - b.v);
+  const i = d.renderer.info;
+  return { terrain, ground, objects, extra, geoms, info: { geometries: i.memory.geometries, textures: i.memory.textures } };
+}
+const sha1 = (v) => crypto.createHash('sha1').update(JSON.stringify(v)).digest('hex');
+async function natFingerprint(ctx, res, tag) {
+  let out = null;
+  await withPage(ctx, res, openApp, async (q) => {
+    const { page } = q;
+    const sd = await page.evaluate(() => { window.__qaSeedRandom(12345); const d = window.__drone; if (typeof d.natSetSeed === 'function') { d.natSetSeed(12345); return true; } return false; });
+    await startViaUi(page, 'mr');
+    await waitReady(page, 0);
+    const ok = await page.evaluate(() => window.__drone.vrRequestWorld(1));
+    if (!ok) throw new Error('vrRequestWorld(1) が拒否された');
+    await waitReady(page, 1);
+    const ph = await waitNaturePhotos(page);
+    if (!ph.ok) res.failures.push(`${tag}: 写真素材が揃わない: ${ph.line}`);
+    await waitFrames(page, 30);
+    await page.evaluate(() => { window.__drone.dbg.freeze = true; });
+    await waitFrames(page, 5);
+    out = await page.evaluate(natCollect);
+    out.seeded = sd; out.photo = ph.line;
+  });
+  return out;
+}
+async function natdet(ctx) {
+  const res = newResult();
+  const A = await natFingerprint(ctx, res, '1回目'), B = await natFingerprint(ctx, res, '2回目');
+  if (!A || !B) { res.failures.push('指紋を取れなかった'); return finish(res); }
+  if (!A.seeded) res.notes.push('natSetSeed が無い版: 自然のシード固定をスキップ');
+  const comps = { 地形の高さ: [A.terrain, B.terrain], vrGround: [A.ground, B.ground], 配置の配列: [A.extra, B.extra], メッシュ群: [A.objects, B.objects], geometry内訳: [A.geoms, B.geoms] };
+  const fp = {};
+  for (const [name, [a, b]] of Object.entries(comps)) {
+    const ha = sha1(a), hb = sha1(b); fp[name] = ha.slice(0, 10);
+    if (ha !== hb) {
+      let where = '';
+      if (Array.isArray(a) && Array.isArray(b)) {
+        const n = Math.max(a.length, b.length); let i = 0; while (i < n && JSON.stringify(a[i]) === JSON.stringify(b[i])) i++;
+        where = ` 最初の差 [${i}]: ${JSON.stringify(a[i])} vs ${JSON.stringify(b[i])}`;
+        if (name.startsWith('地形') || name === 'vrGround') { const N = 41; where += ` (格子 ix=${i % N}, iz=${Math.floor(i / N)})`; }
+      } else where = ` ${JSON.stringify(a)} vs ${JSON.stringify(b)}`;
+      res.failures.push(`非決定的: ${name} が2回で違う.${where.slice(0, 600)}`);
+    }
+  }
+  const total = sha1(comps);
+  res.metrics.fingerprint = total.slice(0, 12);
+  res.metrics.fpParts = Object.entries(fp).map(([k, v]) => `${k}=${v}`).join(' ');
+  res.metrics.geometries = A.info.geometries; res.metrics.textures = A.info.textures;
+  res.metrics.meshes = A.objects.length; res.metrics.nTree = A.extra.nTree;
+  res.metrics.natGeoms = A.geoms.length;
+  res.metrics.geomList = A.geoms.filter((g) => g.vis).map((g) => `${g.name || g.gt}:${g.mt}:${g.v}`).join(' | ');
+  res.notes.push(`指紋 (sha1 先頭12桁) ${total.slice(0, 12)} / 構成 ${res.metrics.fpParts}`);
+  res.notes.push(`自然ワールド: geometries ${A.info.geometries} / textures ${A.info.textures} / vrw.group 内のメッシュ類 ${A.objects.length} / 木 ${A.extra.nTree} / 写真 ${A.photo}`);
+  res.notes.push(`シーン内 geometry の内訳 (一意, 表示中 ${A.geoms.filter((g) => g.vis).length} / 全 ${A.geoms.length}): name | geometry型 | メッシュ型 | 頂点数 | index数 | 表示`);
+  for (const g of A.geoms) res.notes.push(`  ${g.name || '(無名)'} | ${g.gt} | ${g.mt} | v=${g.v} | idx=${g.idx} | ${g.vis ? '表示' : '非表示'}`);
+  return finish(res);
+}
+
 export const SCENARIOS = {
   boot,
   'mode:mr': modeScenario('mr'),
@@ -499,4 +726,6 @@ export const SCENARIOS = {
   multi,
   diag,
   physics,
+  soak,
+  natdet,
 };

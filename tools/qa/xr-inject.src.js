@@ -10,6 +10,22 @@ import { XRDevice, metaQuest3 } from 'iwer';
   window.__qaSeedRandom = (seed) => { s = seed >>> 0; };
 }
 
+// --- タイマーの計数 (soak 用): 生きている setInterval の数と、まだ発火していない setTimeout の数 ---
+// 元の挙動は変えない (引数・戻り値はそのまま)。setTimeout は発火時・clearTimeout 時に Set から外す。
+{
+  const ivs = new Set(), tos = new Set();
+  const sI = window.setInterval, cI = window.clearInterval, sT = window.setTimeout, cT = window.clearTimeout;
+  window.setInterval = function (fn, ms, ...a) { const id = sI.call(this, fn, ms, ...a); ivs.add(id); return id; };
+  window.clearInterval = function (id) { ivs.delete(id); return cI.call(this, id); };
+  window.setTimeout = function (fn, ms, ...a) {
+    if (typeof fn !== 'function') return sT.call(this, fn, ms, ...a);   // 文字列コード (使われない) はそのまま
+    const id = sT.call(this, function (...b) { tos.delete(id); return fn.apply(this, b); }, ms, ...a);
+    tos.add(id); return id;
+  };
+  window.clearTimeout = function (id) { tos.delete(id); return cT.call(this, id); };
+  window.__qaTimers = { intervals: () => ivs.size, timeouts: () => tos.size };
+}
+
 // 深度センシングは外す: three r170 は depth-sensing 有効時に XRWebGLBinding.createProjectionLayer (レイヤー機能) を前提にするが、
 // iwer のレイヤー実装は XRWebGLLayer 経路のみで動くため。深度オクルージョンは本ハーネスでは検証できない (README に記載)。
 const cfg = { ...metaQuest3, supportedFeatures: metaQuest3.supportedFeatures.filter((f) => f !== 'depth-sensing' && f !== 'layers') };
