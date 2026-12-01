@@ -1,0 +1,15 @@
+{
+  "name": "mr-drone-qa",
+  "private": true,
+  "type": "module",
+  "description": "mr-drone 自動QAハーネス (Playwright + iwer による WebXR エミュレーション)",
+  "scripts": { "qa": "node run.mjs" },
+  "devDependencies": {
+    "esbuild": "^0.24.0",
+    "iwer": "^2.0.0",
+    "pixelmatch": "^6.0.0",
+    "playwright": "1.49.1",
+    "pngjs": "^7.0.0",
+    "three": "0.170.0"
+  }
+}
