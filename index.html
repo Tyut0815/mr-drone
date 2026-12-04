@@ -190,7 +190,7 @@
           <div id="dSet">
             <h3>設定</h3>
             <div class="fields">
-              <div id="nameWrap"><label for="pilotname">受験者名（試験場・MR試験の記録を名前ごとに分けます。空欄は「ゲスト」）</label><input id="pilotname" type="text" maxlength="16" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ゲスト"></div>
+              <div id="nameWrap"><label for="pilotname">受験者名（試験場・MR試験の記録を名前ごとに分け、この端末のブラウザだけに保存します。空欄は「ゲスト」）</label><input id="pilotname" type="text" maxlength="16" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ゲスト"></div>
               <div id="roomWrap"><label for="room">ルーム名（必須）</label><input id="room" type="text" maxlength="40" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ルーム名" aria-describedby="roomHint" aria-required="true">
                 <p id="roomHint"></p></div>
               <div id="stickWrap"><label for="stickmode">スティックの割り当て（全ワールド共通）</label><select id="stickmode"><option value="2">モード2：左＝上昇下降・旋回 / 右＝前後・左右</option><option value="1">モード1：左＝前後・旋回 / 右＝上昇下降・左右</option></select></div>
@@ -9844,14 +9844,14 @@ const UI_SWITCH = ['右スティック長押し（0.5秒）', 'ワールド切�
 const UI_EXIT = ['両手のグリップ長押し（1秒）', '終了メニュー（右トリガー = 終了してメニューへ / B = 続ける）'];
 const UI_HAND = 'コントローラーなし（ハンドトラッキング）の場合は自動モードで飛行します。ピンチで離着陸。';
 const UI_WARN_VR = 'VRでは周囲が見えません。その場から動かずに操作してください';
-const UI_EXAM_NOTE = '採点・合否はアプリ独自の参考です。国交省の実地試験実施細則に沿って作っていますが、本番の合否を保証するものではありません。';   // 練習用の目安であることを開始前に伝える (類似アプリと同じ注記)
-const UI_NET_NEED = ['同じ Wi-Fi（同じネットワーク）につないだ端末どうしで飛ばします。', '全員が同じルーム名を入力してください（大文字小文字・空白も同じに）。'];
+const UI_EXAM_NOTE = '採点・合否は国交省の実地試験実施細則を基にしたアプリ独自の参考で、本番の合否を保証しません。本アプリは個人が作った非公式の練習用で、国土交通省・指定試験機関・登録講習機関とは関係がなく、講習や試験の代わりにはなりません。';   // 練習用の目安であることを開始前に伝える (類似アプリと同じ注記)
+const UI_NET_NEED = ['同じ Wi-Fi（同じネットワーク）につないだ端末どうしで飛ばします。', '全員が同じルーム名を入力してください（大文字小文字・空白も同じに）。', '接続の仲介に PeerJS の公開サーバーを使います。同じルームの参加者には機体と頭の位置が、観戦者には部屋の壁・床の形が伝わり、通信の仕組み上 IPアドレスも相手に伝わります。他の人と重ならない長めのルーム名にしてください。'];
 const UI_KB_PAD = ['ゲームパッド／USB送信機', '左右スティック = 操縦（スティックの割り当てに従う）、RT = 呼び戻し（R）。ボタンは同じキーと同じ働き: A = M、B = T、X = H、Y = Y、LB = U、RB = C、LT = G、Start = N、十字キー = 矢印キー、右スティック押し込み = Space。Back = 終了メニュー（再生・記録ボードでは閉じる）、終了メニューは B / Back で閉じる。送信機などはスティック（軸）だけ。軸の並べ替え・反転は URL に ?padaxes=0,1,2,3（- で反転）。送信機のスロットルはばねで中央に戻らないので、ホバーは中央で保持'];   // PC (XR非提示中) のみ。readGamepad
 const UI_KB_EXAM = [['T', '始動 → ↑ で離陸'], ['Y', '科目の切替'], ['M', 'お手本'], ['G', '本番 / 補助表示'], ['U', 'やり直し'], ['K', '位置安定 ON/OFF（フリー練習）'], ['B', '記録ボード'], ['P', '直前の飛行を再生（Space=再生/停止 ←→=送り ↑↓=速さ E/Q=次/前の出来事 O=お手本 Esc=終了）'], ['Backspace', '終了メニュー（Enter = 終了してメニューへ / Esc = 続ける）'], UI_KB_PAD];
 const UI_KB_MR = [['WASD', '前後左右'], ['矢印キー', '上下・旋回'], ['T', '離着陸'], ['M', '自動 ⇄ 手動'], ['R', '呼び戻し'], ['H', 'HUD表示'], ['V', 'ドローン視点'], ['N', 'ワールド切替'], ['Backspace', '終了メニュー（Enter = 終了してメニューへ / Esc = 続ける）'], ['ドラッグ', '視点'], UI_KB_PAD];
 const UI_KB_VIEW = [['ドラッグ', '回転'], ['ホイール', 'ズーム'], ['右ドラッグ / Shift+ドラッグ', '移動'], ['F', '全体表示'], ['T', '真上'], ['N', 'MR部屋 → VR自然 → 試験場の表示切替'], ['1〜9, 0 / 名簿の行', '追尾'], ['Esc', '追尾解除']];
 const UI_MR_ROWS = [['A', '自動 ⇄ 手動の切替'], ['B', '離陸 / 着陸'], ['右トリガー長押し', '手元へ呼び戻し'], ['X', 'HUD表示の切替'], ['左トリガー', 'ドローン視点のモニター'], UI_SWITCH, UI_EXIT];
-const UI_CREDIT = '空・地面・樹皮・岩の写真素材: Poly Haven（CC0）';
+const UI_CREDIT = '空・地面・樹皮・岩の写真と木・草の素材: Poly Haven（CC0）';
 const UI_NAT_ROWS = [['B', '離陸 / 着陸'], ['A', '自動 ⇄ 手動の切替（位置安定OFF中は手動のみ）'], ['左トリガー', '位置安定 ON/OFF（既定ON。OFFだと止まらず風に流されます）'], ['左Y', '風の強さ（無風 → 弱 → 中 → 強）'], ['左スティック押込み', '視点切替（操縦者目線 ⇄ 一人称。一人称は快適モードで速さ・旋回を抑えます）'], ['右トリガー長押し', '手元へ呼び戻し'], ['X', 'HUD表示の切替'], UI_SWITCH, UI_EXIT];
 const UI_EXAM_ROWS = [['B', 'モーター始動 / 停止（スロットルで離陸・降下し、接地すれば着陸）'], ['左Y', '科目の切替'], ['A', 'お手本飛行'], ['左トリガー', '本番 / 補助表示（長押しでやり直し）'], ['右トリガー（短押し）', '直前の飛行を再生（着陸してモーターを止めている時）'], ['左X 1秒長押し', '記録ボード（着陸してモーターを止めている時）'], UI_SWITCH, UI_EXIT];
 const UI_MRX_ROWS = [['右トリガー', '配置: 今の立ち位置と向きでコースを置く'], ['左Y', '配置中は縮尺 / 配置後は科目'], ['左スティック左右', '配置中: 科目の切替'], ['右スティック', '配置中: 位置の微調整（右グリップを押しながら左右 = 向き）'], ['右トリガー1秒長押し', '配置し直し（モーター停止中）'], ['B', 'モーター始動 / 停止'], ['A', 'お手本飛行'], ['左トリガー', '本番 / 補助表示（長押しでやり直し）'], UI_SWITCH, UI_EXIT];
@@ -9861,7 +9861,7 @@ const UI_MULTI_ROWS = UI_MR_ROWS.slice(0, 5).concat([['左Y', '位置合わせ�
  *  ctl(sm) = 主な操作 (sm = スティックのモード 1|2)。more = 操作一覧だけに出す追加の行。 */
 const UI_MODES = {
   mr: { kind: 'MR', world: 0, room: false, fields: ['stick'], pcFields: [], start: 'MRを開始',
-    desc: ['Quest のパススルーで、現実の部屋に仮想のドローンが現れます。', '自動モードでは部屋の中を自由に飛び回り、手動モードではコントローラーで操縦します。', '壁や天井、あなたの頭を避けて飛びます。左トリガーでドローン視点のモニターも出せます。'],
+    desc: ['Meta Quest のパススルーで、現実の部屋に仮想のドローンが現れます。', '自動モードでは部屋の中を自由に飛び回り、手動モードではコントローラーで操縦します。', '壁や天井、あなたの頭を避けて飛びます。左トリガーでドローン視点のモニターも出せます。'],
     need: ['広めの場所で、周囲の安全を確認してから開始してください。', '部屋の壁や床が認識されない時は、左スティック押込みで「スペース設定」を開けます。', UI_HAND],
     ctl: (sm) => uiStickRows(sm).concat(UI_MR_ROWS), kb: UI_KB_MR, more: [] },
   nature: { kind: 'VR', world: 1, room: false, fields: ['stick', 'wind', 'comfort'], pcFields: ['wind', 'comfort'], start: 'VRを開始',
@@ -9886,7 +9886,7 @@ const UI_MODES = {
     pcNeed: UI_NET_NEED.concat(['PCからは飛行に参加できません。ルーム名を入れると観戦になります（自機は飛ばしません）。']) },
   watch: { kind: 'PC', world: 0, room: true, fields: ['room'], pcFields: ['room'], start: '観戦を開始',
     desc: ['PCからルームに入り、参加者全員のドローンを3Dと名簿で見る観戦専用のモードです。', '自機は飛ばしません。名簿の行を押すと、その機体を追いかけます。'],
-    need: UI_NET_NEED.concat(['Quest 側が同じルーム名で参加していると、名簿に出ます。']), ctl: () => [], kb: UI_KB_VIEW, more: [] },
+    need: UI_NET_NEED.concat(['Meta Quest 側が同じルーム名で参加していると、名簿に出ます。']), ctl: () => [], kb: UI_KB_VIEW, more: [] },
 };
 
 (async function boot() {

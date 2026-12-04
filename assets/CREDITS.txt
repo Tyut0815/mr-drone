@@ -8,10 +8,10 @@ No Poly Haven API was used; the files were downloaded directly from https://dl.p
 
 File (in this folder)         Poly Haven asset                              Author(s)                       Source
 ----------------------------  --------------------------------------------  ------------------------------  -------------------------------------------------------------------------
-sky_land_4096.jpg             Kloofendal 48d Partly Cloudy                  see asset page (*)              https://polyhaven.com/a/kloofendal_48d_partly_cloudy
+sky_land_4096.jpg             Kloofendal 48d Partly Cloudy                  Greg Zaal (*)                   https://polyhaven.com/a/kloofendal_48d_partly_cloudy
                               (tonemapped JPG, 8192 -> 4096 px wide, top 1152 rows: sky + the real wooded horizon down to 11 deg below it)
                               (*) v1.3 used the Pure Sky variant of this HDRI, credited to Greg Zaal, Jarod Guest. The full (non pure-sky)
-                                  HDRI used since v1.4 could not be re-checked offline; its author credit is on the asset page.
+                                  HDRI used since v1.4 is credited to Greg Zaal on the asset page.
 ground_grass_1024.jpg         Forrest Ground 01 (diffuse)                   Rob Tuytel                      https://polyhaven.com/a/forrest_ground_01
 ground_meadow_1024.jpg        Rocky Terrain 02 (diffuse)                    Amal Kumar                     https://polyhaven.com/a/rocky_terrain_02
 ground_sand_1024.jpg          Coast Sand 01 (diffuse)                       Rob Tuytel                      https://polyhaven.com/a/coast_sand_01
