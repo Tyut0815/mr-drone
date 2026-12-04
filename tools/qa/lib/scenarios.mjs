@@ -1591,6 +1591,172 @@ async function gamepad(ctx) {
   return finish(res);
 }
 
+// ---------------------------------------------------------------- recio — 記録の書き出し・読み込み (JSON) と 試験員の指示をもう一度 (exRepeat)
+/** ページの中で: 小さな正しい記録のファイル (受験者 QA_RECIO_NAME の要約 2 件 + 軌跡 1 件 + ベスト得点) を recExportObj で作る (q は recPack の Int16 → base64) */
+const QA_RECIO_NAME = 'QA記録';
+function recioMakeFile(name) {
+  const d = window.__drone, I0 = d.EX_ITEMS[0], I4 = d.EX_ITEMS[4], ts0 = Date.now() - 3600 * 1000, ST = d.C.REC_STRIDE, n = 200;
+  const faults = [{ n: 'QAの減点', w: '', p: 1, t: 5, l: 'ピルエット', f: false }];
+  const mk = (it, item, ts, sfx, extra) => Object.assign({ id: ts.toString(36) + '-' + sfx, ts, profile: name, subj: it.id, item, grade: it.grade, world: 'vr', scale: 1, wind: 0, atti: false, date: new Date(ts).toISOString(), dur: 10, limit: it.limit,
+    score: 95, result: 'pass', why: '', name: it.name, faults: [], metrics: null, advice: [], suggest: '', hasTrack: false, fit: false, v: 'qa', sv: 1 }, extra);
+  const a0 = mk(I0, 0, ts0, 'qa01', { score: 85, dur: 100, metrics: { T: { total: 100 }, alt: { meanAbs: 0.1 }, stops: [{ over: 0.2 }, { over: null }] } });
+  const a4 = mk(I4, 4, ts0 + 60000, 'qa02', { faults, metrics: { T: { total: 10 }, alt: { meanAbs: 0.1 }, pir: { T: 20 } }, advice: [{ id: 'qa', kind: 'fix', title: 'QAの助言', obs: 'QAの観察', tip: 'QAのこつ', pts: 1, sev: 0.1, fi: [0] }] });
+  const buf = new Float32Array(n * ST);
+  for (let i = 0; i < n; i++) { const o = i * ST; buf[o] = i / 20; buf[o + 1] = 0.5 * Math.sin(i / 30); buf[o + 2] = i < 10 || i > n - 10 ? 0 : 3.5; buf[o + 3] = 0.5 * Math.cos(i / 30); buf[o + 4] = i * 0.01; buf[o + 7] = 0.3; buf[o + 8] = 0.1; buf[o + 12] = i < 20 ? 0 : i < 40 ? 1 : 2; }
+  const pk = d.recPack(buf, n);
+  const st = (k, leg, txt, a1) => ({ k, leg, txt, ph: 0, nose: 0, a0: a1, a1, tx: 0, tz: 0, fx: null, fz: 0, cx: 0, cz: 0, dir: 1, toH: false, settle: false, dur: 0 });
+  const tr = { id: a4.id, sv: 1, n, q: pk.q, sc: pk.sc, ev: { n: 4, t: [0, 1, 2, 5], k: [1, 1, 1, 2], a: [-1, 2, -1, 0], b: [0, 1, 2, 1] }, plan: [st('idle', '待機', -1, null), st('takeoff', '離陸', 2, 3.5), st('pir', 'ピルエット', -1, 3.5)],
+    info: { item: 4, scale: 1, world: 'vr', wind: 0, atti: false, dur: 10, score: 95, res: 1 }, faults };
+  const file = JSON.parse(JSON.stringify(d.recExportObj([a0, a4], [tr], { [name]: { [I4.id]: 95 } })));
+  return { json: JSON.stringify(file), ids: [a0.id, a4.id], trackId: a4.id, n, best: I4.id };
+}
+async function recio(ctx) {
+  const res = newResult();
+  return withPage(ctx, res, openApp, async ({ page }) => {
+    const has = await page.evaluate(() => { const d = window.__drone; return { io: !!(d && typeof d.recImportObj === 'function'), rep: !!(d && typeof d.exRepeat === 'function'), ver: (document.getElementById('ver') || {}).textContent || '' }; });
+    if (!has.io) { skipScenario(ctx, res, `記録の書き出し・読み込み (__drone.recImportObj) が無い版 (${has.ver})`); return; }
+    const F = await page.evaluate(recioMakeFile, QA_RECIO_NAME);
+    const dbRows = () => page.evaluate(async (nm) => {   // 本物の IndexedDB の中身 (その受験者の要約・軌跡)
+      const d = window.__drone; await d.storeOpen(); await d.store.chain; if (d.store.mode !== 'idb') return { mode: d.store.mode, rows: [], tracks: [], all: -1 };
+      const p = (r) => new Promise((ok, ng) => { r.onsuccess = () => ok(r.result); r.onerror = () => ng(r.error); });
+      const tx = d.store.db.transaction(['attempts', 'tracks'], 'readonly');
+      const rows = await p(tx.objectStore('attempts').index('profile').getAll(nm)), tracks = await p(tx.objectStore('tracks').getAllKeys()), all = await p(tx.objectStore('attempts').count());
+      return { mode: d.store.mode, rows: rows.map((r) => ({ id: r.id, hasTrack: r.hasTrack, item: r.item })), tracks, all };
+    }, QA_RECIO_NAME);
+    const msg = () => page.evaluate(() => document.getElementById('msg').textContent);
+
+    // (1) 開始画面の「記録を読み込む」(ファイル入力) で読み込む → 本物の IndexedDB に 2 件 + 軌跡 1 件
+    await page.setInputFiles('#recFile', { name: 'qa-records.json', mimeType: 'application/json', buffer: Buffer.from(F.json) });
+    await page.waitForFunction(() => /記録を .*件読み込みました|新しい記録はありませんでした|読み込めませんでした/.test(document.getElementById('msg').textContent), null, { polling: 50, timeout: 20000 });
+    const m1 = await msg(), db1 = await dbRows();
+    const ui1 = await page.evaluate(() => ({ file: document.getElementById('recFile').value, exp: document.getElementById('recExp').disabled, imp: document.getElementById('recImp').disabled }));
+    res.notes.push(`読み込み (ファイル入力): 「${m1}」 / IndexedDB: mode=${db1.mode} 要約 ${db1.rows.length} 件 軌跡 ${db1.tracks.length} 件`);
+    if (db1.mode !== 'idb') res.failures.push(`保存が IndexedDB でない (store.mode=${db1.mode}): 本物の IndexedDB で確かめられない`);
+    if (!/記録を 2 件読み込みました/.test(m1)) res.failures.push(`読み込みの知らせが違う: 「${m1}」 (期待「記録を 2 件読み込みました」)`);
+    if (db1.rows.length !== 2 || !F.ids.every((id) => db1.rows.some((r) => r.id === id))) res.failures.push(`IndexedDB の要約が ${db1.rows.length} 件 (期待 2 件: ${F.ids.join(',')})`);
+    if (!db1.tracks.includes(F.trackId) || !db1.rows.some((r) => r.id === F.trackId && r.hasTrack)) res.failures.push(`IndexedDB に軌跡 ${F.trackId} が無い、または要約の hasTrack が false`);
+    if (ui1.file !== '' || ui1.exp || ui1.imp) res.failures.push(`読み込みの後: ファイル入力が空に戻らない、またはボタンが無効のまま (value="${ui1.file}" 書き出し disabled=${ui1.exp} 読み込み disabled=${ui1.imp})`);
+    const best = await page.evaluate((k) => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } }, 'mrdrone.exbest:' + QA_RECIO_NAME);
+    if (!best || best[F.best] !== 95) res.failures.push(`ベスト得点が統合されない (mrdrone.exbest:${QA_RECIO_NAME}=${JSON.stringify(best)})`);
+
+    // (2) 同じファイルをもう一度 (ファイル入力は毎回空に戻るので、同じファイルでも change が起きる) → 全部重複・増えない
+    await page.evaluate(() => { document.getElementById('msg').textContent = ''; });
+    await page.setInputFiles('#recFile', { name: 'qa-records.json', mimeType: 'application/json', buffer: Buffer.from(F.json) });
+    await page.waitForFunction(() => document.getElementById('msg').textContent.length > 0 && !/読み込んでいます/.test(document.getElementById('msg').textContent), null, { polling: 50, timeout: 20000 });
+    const m2 = await msg(), db2 = await dbRows();
+    const r2 = await page.evaluate((j) => window.__drone.recImportObj(JSON.parse(j)), F.json);
+    res.notes.push(`もう一度 (ファイル入力): 「${m2}」 / recImportObj: added=${r2.added} dup=${r2.dup} bad=${r2.bad}`);
+    if (!/新しい記録はありませんでした/.test(m2) || !/重複 2 件/.test(m2)) res.failures.push(`同じファイルの再読み込みの知らせが違う: 「${m2}」 (期待「新しい記録はありませんでした（重複 2 件…」)`);
+    if (!r2.ok || r2.added !== 0 || r2.dup !== 2) res.failures.push(`再読み込み (recImportObj) が全部重複にならない: ${JSON.stringify(r2)}`);
+    if (db2.rows.length !== 2 || db2.all !== db1.all) res.failures.push(`再読み込みで IndexedDB の行が変わった (要約 ${db1.rows.length}→${db2.rows.length}, 全体 ${db1.all}→${db2.all})`);
+
+    // (3) 不正なファイル → 断る・何も書かない (全体の形の違い / 行がすべて不正 / プロトタイプ汚染の試み)
+    const bad = await page.evaluate(async (j) => {
+      const d = window.__drone, f = JSON.parse(j), out = [];
+      const a = JSON.parse(JSON.stringify(f)); a.extra = 1; out.push(['未知のキー', await d.recImportObj(a)]);
+      const b = JSON.parse(JSON.stringify(f)); b.schema = 2; out.push(['schema 2', await d.recImportObj(b)]);
+      const c = JSON.parse(JSON.stringify(f)); c.attempts.forEach((r) => { r.id = 'q' + r.id.slice(1, -4) + 'zzzz'; r.score = 1e9; }); c.tracks = []; out.push(['点が範囲外の行だけ', await d.recImportObj(c)]);
+      const e = JSON.parse(j.replace('"metrics":{', '"metrics":{"__proto__":{"polluted":1},')); e.attempts.forEach((r) => { r.id = 'p' + r.id.slice(1); }); e.tracks = []; out.push(['指標に __proto__', await d.recImportObj(e)]);
+      return { out: out.map(([k, r]) => [k, r.ok, r.added, r.bad, r.err]), polluted: ({}).polluted !== undefined || Object.prototype.polluted !== undefined };
+    }, F.json);
+    const db3 = await dbRows();
+    res.notes.push(`不正なファイル: ${bad.out.map(([k, ok, add, b, err]) => `${k}: ok=${ok} added=${add} bad=${b}${err ? ' 「' + err + '」' : ''}`).join(' / ')}`);
+    for (const [k, ok, add, b] of bad.out) { if (add !== 0) res.failures.push(`不正なファイル (${k}) で ${add} 件読み込んだ`); if (ok && !(b > 0)) res.failures.push(`不正なファイル (${k}) が bad に数えられない`); }
+    if (bad.out[0][1] || bad.out[1][1]) res.failures.push('全体の形が違うファイル (未知のキー / schema 2) を ok=true で受け付けた');
+    if (bad.polluted) res.failures.push('Object.prototype が汚染された (__proto__ のキーを写した)');
+    if (db3.all !== db1.all) res.failures.push(`不正なファイルの後に IndexedDB の行数が変わった (${db1.all}→${db3.all})`);
+
+    // (4) 書き出し: recExportAll に読み込んだ行・軌跡が入り、その出力は recImportCheck を通る。開始画面の「記録を書き出す」でファイル名がこの端末の日付
+    const ex = await page.evaluate(async (ids) => {
+      const d = window.__drone, o = await d.recExportAll(), P = d.recImportCheck(JSON.parse(JSON.stringify(o)));
+      return { n: o.attempts.length, has: ids.map((id) => o.attempts.some((a) => a.id === id)), tr: o.tracks.map((t) => t.id), hasTrack: o.attempts.filter((a) => a.hasTrack).map((a) => a.id), ok: P.ok, bad: P.bad, nP: P.attempts.length };
+    }, F.ids);
+    res.notes.push(`recExportAll: 要約 ${ex.n} 件 軌跡 ${ex.tr.length} 件 / recImportCheck ok=${ex.ok} bad=${ex.bad}`);
+    if (!ex.has.every(Boolean)) res.failures.push(`書き出しに読み込んだ行が無い (${F.ids.filter((_, i) => !ex.has[i]).join(',')})`);
+    if (!ex.tr.includes(F.trackId) || !ex.hasTrack.includes(F.trackId)) res.failures.push(`書き出しに軌跡 ${F.trackId} が無い、または hasTrack が false`);
+    if (!ex.ok || ex.bad !== 0 || ex.nP !== ex.n) res.failures.push(`書き出したファイルが recImportCheck を通らない (ok=${ex.ok} bad=${ex.bad} ${ex.nP}/${ex.n})`);
+    const dl = page.waitForEvent('download', { timeout: 15000 }).catch(() => null);
+    await page.evaluate(() => document.getElementById('recExp').click());
+    const dlv = await dl;
+    await page.waitForFunction(() => /書き出しました|書き出せませんでした|書き出す記録がありません/.test(document.getElementById('msg').textContent), null, { polling: 50, timeout: 15000 }).catch(() => {});
+    const m4 = await msg(), want = await page.evaluate(() => { const t = new Date(), p = (v) => String(v).padStart(2, '0'); return 'mrdrone-records-' + t.getFullYear() + p(t.getMonth() + 1) + p(t.getDate()) + '.json'; });
+    res.notes.push(`「記録を書き出す」: 「${m4}」 / ダウンロード ${dlv ? dlv.suggestedFilename() : 'なし'}`);
+    if (!m4.includes(want)) res.failures.push(`書き出しの知らせ「${m4}」にこの端末の日付のファイル名 ${want} が無い`);
+    if (dlv) {
+      if (dlv.suggestedFilename() !== want) res.failures.push(`ダウンロードのファイル名 ${dlv.suggestedFilename()} (期待 ${want})`);
+      const p = await dlv.path().catch(() => null);
+      if (p) { let j = null; try { j = JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { res.failures.push(`ダウンロードした JSON が読めない: ${firstLine(e)}`); } if (j && !(j.app === 'mr-drone' && F.ids.every((id) => j.attempts.some((a) => a.id === id)))) res.failures.push('ダウンロードした JSON に読み込んだ行が無い'); }
+    } else res.notes.push('⚠ ダウンロードのイベントが来ない (ヘッドレスの環境による可能性。知らせの文で判定)');
+
+    // (5) 試験場へ: 記録ボードがその受験者の行を見る、読み込んだ軌跡から再生できる
+    await startViaUi(page, 'exam');
+    await waitReady(page, 2).catch((e) => { throw new Error(`試験場に入れない: ${firstLine(e)}`); });
+    await waitFrames(page, 10);
+    const bd = await page.evaluate(async (nm) => {
+      const d = window.__drone; d.recSetProfile(nm, false); await d.storeLoad(nm); d.exSetItem(4); if (d.sim.mode !== 1) d.exDemoStop();
+      return { rows: d.storeRows(nm).length, hist: d.rbHist().length, nAll: d.rbStat().nAll, prof: d.prof.name };
+    }, QA_RECIO_NAME);
+    res.notes.push(`記録ボードのデータ (${bd.prof}): storeRows ${bd.rows} / rbHist ${bd.hist} / rbStat.nAll ${bd.nAll}`);
+    if (bd.rows !== 2 || bd.hist !== 2 || bd.nAll !== 2) res.failures.push(`記録ボードが読み込んだ行を見ない (storeRows ${bd.rows} rbHist ${bd.hist} rbStat.nAll ${bd.nAll}, 期待 2)`);
+    await page.waitForFunction(() => window.__drone.fade.phase === 0 && window.__drone.rpCanEnter(), null, { polling: 100, timeout: 20000 }).catch(() => {});
+    const err0 = await page.evaluate(() => window.__drone.rec.err);
+    // 記録ボードの 3 ページを描く (概要・科目 (止まる地点の行き過ぎ = stops を読む 2S)・履歴)
+    const rbr = await page.evaluate(() => {
+      const d = window.__drone, o = { open: d.rbOpen(), pages: [] };
+      if (o.open) { for (const p of [0, 1, 2]) { try { d.rb.subj = 0; d.rbSetPage(p); d.rbDraw(); o.pages.push(p + ':ok'); } catch (e) { o.pages.push(p + ':' + String(e && e.message || e)); } } d.rbClose(true); }
+      return o;
+    });
+    await waitFrames(page, 3);
+    res.notes.push(`記録ボード: rbOpen=${rbr.open} ${rbr.pages.join(' ')}`);
+    if (!rbr.open) res.failures.push('記録ボードが開かない (rbOpen=false)');
+    for (const s of rbr.pages) if (!s.endsWith(':ok')) res.failures.push(`記録ボードのページ ${s}`);
+    const rs = await page.evaluate((tid) => { const d = window.__drone, src = d.rpPickLatest(); return { id: src ? src.id : null, can: d.rpCanEnter(), ok: src ? d.rpStart(src) : false, tid }; }, F.trackId);
+    res.notes.push(`再生: rpPickLatest=${rs.id} rpCanEnter=${rs.can} rpStart=${rs.ok}`);
+    if (rs.id !== F.trackId) res.failures.push(`rpPickLatest が読み込んだ軌跡の行を返さない (${rs.id}, 期待 ${F.trackId})`);
+    else if (!rs.ok) res.failures.push(`読み込んだ軌跡で rpStart が受け付けない (rpCanEnter=${rs.can})`);
+    else {
+      const on = await page.waitForFunction(() => window.__drone.rp.on && !window.__drone.rp.pending, null, { polling: 50, timeout: 30000 }).then(() => true, () => false);
+      const b = await page.evaluate(() => { const rp = window.__drone.rp; return { on: rp.on, pending: rp.pending, err: rp.err, id: rp.data ? rp.data.id : null, n: rp.data ? rp.data.n : 0, dur: rp.dur }; });
+      res.notes.push(`再生の組み立て: rp.on=${b.on} id=${b.id} 標本 ${b.n} 長さ ${round(b.dur, 2)}s err="${b.err}"`);
+      if (!on) res.failures.push(`読み込んだ軌跡の再生が始まらない (rp.on=${b.on} pending=${b.pending} err=${b.err})`);
+      else {
+        if (b.id !== F.trackId || b.n !== F.n) res.failures.push(`再生しているのが読み込んだ軌跡でない (id=${b.id} 標本 ${b.n})`);
+        if (!(Math.abs(b.dur - (F.n - 1) / 20) < 0.01)) res.failures.push(`再生の長さ ${b.dur}s (期待 ${(F.n - 1) / 20}s: 時刻のチャンネルの復元が違う)`);
+        await page.evaluate(() => { const d = window.__drone; d.rpSeek(d.rp.dur / 2); });
+        await waitFrames(page, 5);
+        await page.evaluate(() => window.__drone.rpExit());
+        await waitFrames(page, 3);
+        if (await page.evaluate(() => window.__drone.rp.on)) res.failures.push('rpExit の後も rp.on=true');
+      }
+    }
+    const e1 = await page.evaluate(() => ({ err: window.__drone.rec.err, last: window.__drone.rec.errLast }));
+    if (e1.err > err0) res.failures.push(`記録ボード・再生で例外 (rec.err +${e1.err - err0}): ${e1.last}`);
+
+    // (6) exRepeat (J / パッドの左スティック押し込み): 直前の指示の字幕を戻す。発言の記録 (ex.log)・点数・結果・減点は変えない
+    if (!has.rep) { res.failures.push('__drone.exRepeat が無い'); return; }
+    const rp1 = await page.evaluate(() => {
+      const d = window.__drone, e = d.ex, snap = () => ({ log: e.log.length, score: e.score, res: e.res, faults: e.faults.length, armed: e.armed, say: e.say });
+      const o = { pad10: (d.PAD_BTN.find((x) => x[0] === 10) || [])[1] || null };
+      e.say = ''; o.none = d.exRepeat();
+      d.exSay('QAの指示です。B地点へ移動してください'); const s0 = snap();
+      e.cap.txt = ''; e.cap.t = 0;                                 // 字幕が消えた後
+      o.ok = d.exRepeat(); o.cap = e.cap.txt; o.capT = e.cap.t; o.kind = e.cap.kind; const s1 = snap();
+      e.cap.txt = ''; e.cap.t = 0; const had = d.keys.has('KeyJ');
+      d.deskKeyDown('KeyJ', false); o.keyCap = e.cap.txt; if (!had) d.keys.delete('KeyJ'); const s2 = snap();
+      o.rbOpened = d.rbOpen(); e.cap.txt = ''; o.busy = d.exRepeat(); o.busyCap = e.cap.txt; d.rbClose(true);
+      o.s0 = s0; o.s1 = s1; o.s2 = s2; return o;
+    });
+    res.notes.push(`exRepeat: 指示なし=${rp1.none} / 指示の後=${rp1.ok} 字幕「${rp1.cap}」(${round(rp1.capT, 1)}s kind=${rp1.kind}) / J キー「${rp1.keyCap}」/ 記録ボード中=${rp1.busy} / ex.log ${rp1.s0.log}→${rp1.s1.log}→${rp1.s2.log} / パッド 10 → ${rp1.pad10}`);
+    if (rp1.none !== false) res.failures.push('指示が無い時に exRepeat が true を返した');
+    if (rp1.ok !== true || rp1.cap !== rp1.s0.say || !(rp1.capT > 0) || rp1.kind !== 0) res.failures.push(`exRepeat が直前の指示の字幕を戻さない (戻り値 ${rp1.ok} 字幕「${rp1.cap}」 t=${rp1.capT} kind=${rp1.kind})`);
+    if (rp1.keyCap !== rp1.s0.say) res.failures.push(`deskKeyDown('KeyJ') で指示が戻らない (字幕「${rp1.keyCap}」)`);
+    for (const [tag, s] of [['exRepeat', rp1.s1], ['J キー', rp1.s2]]) for (const k of ['log', 'score', 'res', 'faults', 'armed', 'say']) if (s[k] !== rp1.s0[k]) res.failures.push(`${tag} で ex.${k === 'log' ? 'log.length' : k === 'faults' ? 'faults.length' : k} が変わった (${rp1.s0[k]} → ${s[k]})`);
+    if (!rp1.rbOpened) res.notes.push('⚠ 記録ボードが開けず、ボード中の exRepeat は確かめていない');
+    else if (rp1.busy !== false || rp1.busyCap !== '') res.failures.push(`記録ボードを開いている間に exRepeat が働いた (戻り値 ${rp1.busy} 字幕「${rp1.busyCap}」)`);
+    if (rp1.pad10 !== 'KeyJ') res.failures.push(`PAD_BTN の button 10 (左スティック押し込み) が KeyJ でない (${rp1.pad10})`);
+  });
+}
+
 export const SCENARIOS = {
   boot,
   'mode:mr': modeScenario('mr'),
@@ -1613,4 +1779,5 @@ export const SCENARIOS = {
   'wind3:nature': wind3nature,
   replay,
   gamepad,
+  recio,
 };

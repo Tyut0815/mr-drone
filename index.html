@@ -27,6 +27,8 @@
   #nameWrap label, #windWrap label { display:block; font-size:13px; color:var(--muted); margin:0 0 6px; }
   #pilotname { width:100%; box-sizing:border-box; padding:12px 14px; border-radius:12px; border:1px solid #ffffff33; background:#0b0f14aa; color:var(--fg); font-size:16px; font-family:inherit; }
   #pilotname:focus { outline:2px solid var(--accent); outline-offset:1px; }
+  #recIo { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0 0; }   /* 記録の書き出し・読み込み (試験場・MR試験。受験者名の下) */
+  #recIo button.sec { padding:8px 14px; font-size:14px; border-radius:10px; }
   #roomWrap { margin:0 0 14px; }
   #roomWrap label { display:block; font-size:13px; color:var(--muted); margin:0 0 6px; }
   #room { width:100%; box-sizing:border-box; padding:12px 14px; border-radius:12px; border:1px solid #ffffff33; background:#0b0f14aa; color:var(--fg); font-size:16px; font-family:inherit; }
@@ -190,7 +192,8 @@
           <div id="dSet">
             <h3>設定</h3>
             <div class="fields">
-              <div id="nameWrap"><label for="pilotname">受験者名（試験場・MR試験の記録を名前ごとに分け、この端末のブラウザだけに保存します。空欄は「ゲスト」）</label><input id="pilotname" type="text" maxlength="16" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ゲスト"></div>
+              <div id="nameWrap"><label for="pilotname">受験者名（試験場・MR試験の記録を名前ごとに分け、この端末のブラウザだけに保存します。空欄は「ゲスト」）</label><input id="pilotname" type="text" maxlength="16" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ゲスト">
+                <div id="recIo"><button id="recExp" type="button" class="sec">記録を書き出す</button><button id="recImp" type="button" class="sec">記録を読み込む</button><input id="recFile" type="file" accept=".json,application/json" hidden></div></div>
               <div id="roomWrap"><label for="room">ルーム名（必須）</label><input id="room" type="text" maxlength="40" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ルーム名" aria-describedby="roomHint" aria-required="true">
                 <p id="roomHint"></p></div>
               <div id="stickWrap"><label for="stickmode">スティックの割り当て（全ワールド共通）</label><select id="stickmode"><option value="2">モード2：左＝上昇下降・旋回 / 右＝前後・左右</option><option value="1">モード1：左＝前後・旋回 / 右＝上昇下降・左右</option></select></div>
@@ -4755,6 +4758,13 @@ function exAnnounce(txt) {
   exSpeak(txt);
 }
 function exSay(txt, id) { ex.say = txt; if (id !== undefined) ex.txId = id; exAnnounce(txt); }
+/** 試験員の直前の指示をもう一度 (字幕 + 音声)。判定・試験の状態・発言の記録 (ex.log) には触れない。指示が無ければ短い知らせだけ。 */
+function exRepeat() {
+  if (!world.ex || recBusy()) return false;
+  if (!ex.say) { exNotice('もう一度伝える指示はありません'); return false; }
+  ex.cap.txt = ex.say; ex.cap.t = C.EX_CAP_S; ex.cap.kind = 0; exSpeak(ex.say);
+  return true;
+}
 /** 補助表示の減点などの短い知らせ (字幕の橙色)。音声は出さない。 */
 function exToast(txt, kind) { ex.cap.txt = txt; ex.cap.t = 3.5; ex.cap.kind = kind || 1; ex.notice = txt; ex.noticeT = 3.5; }
 function exNotice(txt) { ex.notice = txt; ex.noticeT = 3; }
@@ -5772,6 +5782,265 @@ async function storeWipe() {
 }
 function recShowStoreNotice() {                                  // 「記録はこのセッション中のみ保存されます」など: 1 回だけ (試験場 / MR試験の中で)
   if (store.noticeWant && !store.noticeShown && world.ex) { store.noticeShown = true; store.noticeWant = false; exNotice(store.noticeTxt || '記録はこのセッション中のみ保存されます'); }
+}
+
+/* ---- 記録の書き出し・読み込み (JSON ファイル。この端末の中だけで扱い、どこへも送らない) ----
+ *   書き出し: 全受験者の要約 (attempts) + 軌跡 (tracks。Int16 の q は base64) + 試験場のベスト得点 (localStorage の mrdrone.exbest*)。
+ *   読み込み: ファイルは信頼しない。全体の形・各行の型と範囲を厳しく確かめ、知らないキーを含む行は読まない (値を評価・実行することは一切ない)。
+ *   既にある記録 (同じ id、または同じ受験者・時刻・科目) は飛ばして足すだけ。受験者ごとの上限 (REC_CAP) と軌跡の保持は保存と同じ規則 (recRetain)。 */
+const REC_IO = { APP: 'mr-drone', KIND: 'records', SCHEMA: 1, MAX_BYTES: 48 * 1024 * 1024, MAX_ATT: 100000, MAX_TR: 5000, MAX_NAMES: 1000, STR: 400, NODES: 20000 };   // 上限: ファイル 48 MB (受験者 1 人の軌跡が最大で約 20 MB) / 要約の行 / 軌跡 / 受験者の数 (要約・ベスト得点それぞれ) / 文字列の長さ / 指標 1 行の値の数
+const REC_IO_BAD = new Set(['__proto__', 'constructor', 'prototype']);   // キー・名前に使わせない (プロトタイプ汚染の防止)
+const REC_IO_ID = /^[0-9a-z]{1,12}-[0-9a-z]{4}$/;                         // recNewId の形
+const REC_IO_TOP = new Set(['app', 'kind', 'schema', 'exported', 'appVersion', 'attempts', 'tracks', 'best']);
+const REC_IO_SK = new Set(['id', 'ts', 'profile', 'subj', 'item', 'grade', 'world', 'scale', 'wind', 'atti', 'date', 'dur', 'limit', 'score', 'result', 'why', 'name', 'faults', 'metrics', 'advice', 'suggest', 'hasTrack', 'fit', 'v', 'sv']);   // 要約 (recSummary)
+const REC_IO_FK = new Set(['n', 'w', 'p', 't', 'l', 'f']), REC_IO_AK = new Set(['id', 'kind', 'title', 'obs', 'tip', 'pts', 'sev', 'fi']);   // 減点 / 助言
+const REC_IO_TK = new Set(['id', 'sv', 'n', 'q', 'sc', 'ev', 'plan', 'info', 'faults']), REC_IO_EK = new Set(['n', 't', 'k', 'a', 'b']), REC_IO_IK = new Set(['item', 'scale', 'world', 'wind', 'atti', 'dur', 'score', 'res']);   // 軌跡 (recPersist) / 出来事 / 試行の情報
+const REC_IO_PK = new Set(['k', 'leg', 'txt', 'ph', 'nose', 'a0', 'a1', 'tx', 'tz', 'fx', 'fz', 'cx', 'cz', 'dir', 'toH', 'settle', 'dur']);   // 指示の列 (recPlanSnap)
+const REC_IO_MARR = ['legs', 'stops', 'hov', 'zones', 'ramp'], REC_IO_MOBJ = ['T', 'alt', 'hdg', 'spd', 'land', 'f8', 'pir', 'emg', 'atti'];   // 指標 (recMetrics) で 配列 / オブジェクト (または null) であるべきキー
+const recIoObj = (o) => !!o && typeof o === 'object' && !Array.isArray(o) && (Object.getPrototypeOf(o) === Object.prototype || Object.getPrototypeOf(o) === null);
+const recIoKeys = (o, ok) => { for (const k of Object.keys(o)) if (!ok.has(k)) return false; return true; };   // 知らないキー (__proto__ なども) があれば false
+const recIoHas = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const recIoNum = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi;
+const recIoInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+const recIoStr = (v, max) => typeof v === 'string' && v.length <= (max || REC_IO.STR);
+const recIoName = (v) => typeof v === 'string' && !REC_IO_BAD.has(v) && recNameClean(v) === v;   // 受験者名: 整形しても変わらない名前だけ
+const recIoMaxN = () => { let lim = 0; for (const it of EX_ITEMS) if (it.limit > lim) lim = it.limit; return Math.ceil((lim + C.REC_MARGIN_S) * C.REC_HZ); };   // 1 試行の標本数の上限 (rec.buf と同じ)
+function recIoB64(buf) {                                       // ArrayBuffer (または型付き配列) → base64
+  const u = ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(buf); let s = '';
+  for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function recIoUnB64(s, bytes) {                                // base64 → ArrayBuffer。長さがちょうど bytes でなければ null
+  if (typeof s !== 'string' || s.length !== Math.ceil(bytes / 3) * 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) return null;
+  let b; try { b = atob(s); } catch (e) { return null; }
+  if (b.length !== bytes) return null;
+  const u = new Uint8Array(bytes); for (let i = 0; i < bytes; i++) u[i] = b.charCodeAt(i);
+  return u.buffer;
+}
+/** 素の JSON の値 (null / 真偽 / 有限の数 / 短い文字列 / 配列 / 素のオブジェクト) だけを、深さ・個数の上限つきで写す。それ以外は例外。 */
+function recIoPlain(v, d, cnt) {
+  if (++cnt.n > REC_IO.NODES || d > 6) throw new Error('size');
+  if (v === null || typeof v === 'boolean') return v;
+  if (typeof v === 'number') { if (!Number.isFinite(v)) throw new Error('num'); return v; }
+  if (typeof v === 'string') { if (v.length > REC_IO.STR) throw new Error('str'); return v; }
+  if (Array.isArray(v)) { if (v.length > 2000) throw new Error('arr'); const o = []; for (let i = 0; i < v.length; i++) o.push(recIoPlain(v[i], d + 1, cnt)); return o; }
+  if (!recIoObj(v)) throw new Error('obj');
+  const ks = Object.keys(v); if (ks.length > 64) throw new Error('keys');
+  const o = {}; for (const k of ks) { if (REC_IO_BAD.has(k) || !/^[A-Za-z0-9_]{1,32}$/.test(k)) throw new Error('key'); o[k] = recIoPlain(v[k], d + 1, cnt); }
+  return o;
+}
+function recIoFaults(F) {                                      // 減点の列 → 写し (不正なら null)
+  if (!Array.isArray(F) || F.length > 500) return null;
+  const o = [];
+  for (const f of F) {
+    if (!recIoObj(f) || !recIoKeys(f, REC_IO_FK) || !recIoStr(f.n, 120) || !recIoNum(f.p, 0, 1000) || !recIoNum(f.t, -1e3, 1e5) || (f.w !== undefined && !recIoStr(f.w, 200)) || (f.l !== undefined && !recIoStr(f.l, 120)) || (f.f !== undefined && typeof f.f !== 'boolean')) return null;
+    o.push({ n: f.n, w: f.w || '', p: f.p, t: f.t, l: f.l || '', f: !!f.f });
+  }
+  return o;
+}
+function recIoAdvice(A) {                                      // 助言の列 → 写し (不正なら null)
+  if (!Array.isArray(A) || A.length > 30) return null;
+  const o = [];
+  for (const w of A) {
+    if (!recIoObj(w) || !recIoKeys(w, REC_IO_AK) || (w.kind !== 'fix' && w.kind !== 'good') || !recIoStr(w.title, 200) || !recIoStr(w.obs, 600) || (w.tip !== undefined && !recIoStr(w.tip, 600)) || (w.id !== undefined && !recIoStr(w.id, 40))
+      || (w.pts !== undefined && !recIoNum(w.pts, 0, 1e4)) || (w.sev !== undefined && !recIoNum(w.sev, -1e6, 1e6)) || (w.fi !== undefined && (!Array.isArray(w.fi) || w.fi.length > 500 || !w.fi.every((i) => recIoInt(i, 0, 499))))) return null;
+    o.push({ id: w.id || '', kind: w.kind, title: w.title, obs: w.obs, tip: w.tip || '', pts: w.pts || 0, sev: w.sev || 0, fi: w.fi ? w.fi.slice() : [] });
+  }
+  return o;
+}
+function recIoMetrics(m) {                                     // 指標 → 写し (無ければ null。不正なら例外)
+  if (m === null || m === undefined) return null;
+  const o = recIoPlain(m, 0, { n: 0 }); if (!recIoObj(o)) throw new Error('metrics');
+  for (const k of REC_IO_MARR) if (recIoHas(o, k) && (!Array.isArray(o[k]) || !o[k].every(recIoObj))) throw new Error('metrics');   // 要素も素のオブジェクト (記録ボードが stops[i].over などを読む)
+  for (const k of REC_IO_MOBJ) if (recIoHas(o, k) && o[k] !== null && !recIoObj(o[k])) throw new Error('metrics');
+  return o;
+}
+/** 要約 1 行を確かめて、保存する形に写す (不正なら null)。科目名・等級・日付は今の定義と時刻から作り直す。tsMax = 時刻の上限 (未来の時刻の行は読まない: recNewId の時刻が先へ進んでしまうため) */
+function recIoAttempt(r, tsMax) {
+  if (!recIoObj(r) || !recIoKeys(r, REC_IO_SK) || typeof r.id !== 'string' || !REC_IO_ID.test(r.id) || !recIoInt(r.ts, 1e12, Math.min(9e12, tsMax || 9e12)) || !recIoName(r.profile)) return null;
+  if (!recIoInt(r.item, 0, EX_NSUBJ - 1) || r.subj !== EX_ITEMS[r.item].id || (r.grade !== undefined && r.grade !== EX_ITEMS[r.item].grade)) return null;
+  if ((r.result !== 'pass' && r.result !== 'fail' && r.result !== 'abort') || !recIoNum(r.score, 0, 100) || (r.sv !== undefined && r.sv !== REC_SCHEMA)) return null;
+  if ((r.world !== undefined && r.world !== 'vr' && r.world !== 'mr') || (r.scale !== undefined && !recIoNum(r.scale, 0.01, 1)) || (r.wind !== undefined && !recIoInt(r.wind, 0, 3)) || (r.atti !== undefined && typeof r.atti !== 'boolean')) return null;
+  if ((r.dur !== undefined && !recIoNum(r.dur, 0, 1e5)) || (r.limit !== undefined && !recIoNum(r.limit, 0, 1e5)) || (r.why !== undefined && !recIoStr(r.why, 200)) || (r.name !== undefined && !recIoStr(r.name, 80)) || (r.date !== undefined && !recIoStr(r.date, 40))) return null;
+  if ((r.suggest !== undefined && !recIoStr(r.suggest, 400)) || (r.hasTrack !== undefined && typeof r.hasTrack !== 'boolean') || (r.fit !== undefined && typeof r.fit !== 'boolean') || (r.v !== undefined && !recIoStr(r.v, 40))) return null;
+  const faults = r.faults === undefined ? [] : recIoFaults(r.faults), advice = r.advice === undefined ? [] : recIoAdvice(r.advice); if (!faults || !advice) return null;
+  let metrics = null; try { metrics = recIoMetrics(r.metrics); } catch (e) { return null; }
+  const it = EX_ITEMS[r.item];
+  return { id: r.id, ts: r.ts, profile: r.profile, subj: it.id, item: r.item, grade: it.grade, world: r.world || 'vr', scale: r.scale === undefined ? 1 : r.scale, wind: r.wind === undefined ? 0 : r.wind, atti: !!r.atti, date: new Date(r.ts).toISOString(), dur: r.dur || 0, limit: r.limit === undefined ? it.limit : r.limit,
+    score: r.score, result: r.result, why: r.why || '', name: it.name, faults, metrics, advice, suggest: r.suggest || '', hasTrack: false, fit: !!r.fit, v: r.v || '', sv: REC_SCHEMA };
+}
+/** 軌跡 1 件を確かめて、保存する形 (q = ArrayBuffer) に写す (不正なら null)。出来事の時刻・値の null は NaN に戻す (JSON は NaN を書けない)。 */
+function recIoTrack(t, maxN) {
+  if (!recIoObj(t) || !recIoKeys(t, REC_IO_TK) || typeof t.id !== 'string' || !REC_IO_ID.test(t.id) || (t.sv !== undefined && t.sv !== REC_SCHEMA) || !recIoInt(t.n, 2, maxN)) return null;
+  const S = C.REC_STRIDE, q = recIoUnB64(t.q, t.n * S * 2); if (!q) return null;
+  if (!Array.isArray(t.sc) || t.sc.length !== S || !t.sc.every((v, c) => (REC_INT_CH.includes(c) ? v === 1 : recIoNum(v, 0, 1) && v > 0))) return null;   // 倍率は recPackStep と同じ範囲 (最大値 / 32767、値が全て 0 なら 1。整数のチャンネルは 1)。大きな倍率は再生の長さ (お手本の経路の標本数) を膨らませる
+  const e = t.ev; if (!recIoObj(e) || !recIoKeys(e, REC_IO_EK) || !recIoInt(e.n, 0, 256)) return null;
+  for (const k of ['t', 'k', 'a', 'b']) if (!Array.isArray(e[k]) || e[k].length !== e.n) return null;
+  if (!e.t.every((v) => v === null || recIoNum(v, -1e3, 1e5)) || !e.k.every((v) => recIoInt(v, 0, 255)) || !e.a.every((v) => recIoInt(v, -32768, 32767)) || !e.b.every((v) => v === null || recIoNum(v, -1e9, 1e9))) return null;
+  const I = t.info;
+  if (!recIoObj(I) || !recIoKeys(I, REC_IO_IK) || !recIoInt(I.item, 0, EX_NSUBJ - 1) || !recIoNum(I.scale, 0.01, 1) || (I.world !== 'vr' && I.world !== 'mr') || !recIoInt(I.wind, 0, 3) || typeof I.atti !== 'boolean' || !recIoNum(I.dur, 0, 1e5) || !recIoNum(I.score, 0, 100) || !recIoInt(I.res, 0, 3)) return null;
+  if (!Array.isArray(t.plan) || t.plan.length > 300) return null;
+  const plan = [];
+  for (const s of t.plan) {
+    if (!recIoObj(s) || !recIoKeys(s, REC_IO_PK) || (s.txt !== undefined && !recIoInt(s.txt, -1, EX_TXT.length - 1))) return null;   // txt = 指示文の番号 (再生のパネルが EX_TXT[txt] を出す)
+    const o = {};
+    for (const k of Object.keys(s)) { const v = s[k]; if (k === 'k' || k === 'leg' ? !recIoStr(v, 80) : k === 'toH' || k === 'settle' ? typeof v !== 'boolean' : v !== null && !recIoNum(v, -1e6, 1e6)) return null; o[k] = v; }
+    plan.push(o);
+  }
+  const faults = recIoFaults(t.faults); if (!faults) return null;
+  const nan = (v) => (v === null ? NaN : v);
+  return { id: t.id, sv: REC_SCHEMA, n: t.n, q, sc: t.sc.slice(), ev: { n: e.n, t: e.t.map(nan), k: e.k.slice(), a: e.a.slice(), b: e.b.map(nan) }, plan, info: { item: I.item, scale: I.scale, world: I.world, wind: I.wind, atti: I.atti, dur: I.dur, score: I.score, res: I.res }, faults };
+}
+/** 書き出す形 (純粋関数)。attempts = 要約の行 / tracks = 軌跡 (q は ArrayBuffer) / best = { 受験者名: { 科目: 点 } }。要約の hasTrack は軌跡が一緒に入るかで決め直す。 */
+function recExportObj(attempts, tracks, best, now) {
+  const at = [], ids = new Set();
+  for (const s of attempts || []) if (s && typeof s.id === 'string' && !ids.has(s.id)) { ids.add(s.id); at.push(s); }
+  const tr = [], has = new Set();
+  for (const t of tracks || []) {
+    if (!t || typeof t.id !== 'string' || !ids.has(t.id) || has.has(t.id) || !t.q || !(t.q instanceof ArrayBuffer || ArrayBuffer.isView(t.q))) continue;
+    has.add(t.id); tr.push({ id: t.id, sv: t.sv || REC_SCHEMA, n: t.n, q: recIoB64(t.q), sc: Array.from(t.sc || []), ev: t.ev, plan: t.plan, info: t.info, faults: t.faults });
+  }
+  const out = at.map((s) => Object.assign({}, s, { hasTrack: has.has(s.id) })).sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1));
+  return { app: REC_IO.APP, kind: REC_IO.KIND, schema: REC_IO.SCHEMA, exported: new Date(now || Date.now()).toISOString(), appVersion: APP_VERSION, attempts: out, tracks: tr, best: best || {} };
+}
+/** 読み込むファイルの中身を確かめる (純粋関数)。全体の形が違えば ok=false (err に理由)。形の合わない行は bad に数えて読まない。ファイルの中の重複は dup に数える。now = 今の時刻 (これより 1 日以上先の時刻の行は読まない) */
+function recImportCheck(obj, now) {
+  const no = (err) => ({ ok: false, err, attempts: [], tracks: [], best: [], bad: 0, dup: 0 });
+  if (!recIoObj(obj) || !recIoKeys(obj, REC_IO_TOP) || obj.app !== REC_IO.APP || obj.kind !== REC_IO.KIND) return no('このアプリの記録のファイルではありません');
+  if (obj.schema !== REC_IO.SCHEMA) return no('対応していない版の記録のファイルです');
+  if (!Array.isArray(obj.attempts) || !Array.isArray(obj.tracks) || (obj.best !== undefined && !recIoObj(obj.best)) || (obj.exported !== undefined && !recIoStr(obj.exported, 40)) || (obj.appVersion !== undefined && !recIoStr(obj.appVersion, 40))) return no('記録のファイルの形が正しくありません');
+  if (obj.attempts.length > REC_IO.MAX_ATT || obj.tracks.length > REC_IO.MAX_TR || (obj.best && Object.keys(obj.best).length > REC_IO.MAX_NAMES)) return no('記録の数が多すぎます');
+  let bad = 0, dup = 0; const A = [], byId = new Map(), keys = new Set(), names = new Set(), tsMax = (now || Date.now()) + 86400000;
+  for (const r of obj.attempts) {
+    const a = recIoAttempt(r, tsMax); if (!a) { bad++; continue; }
+    const k = a.profile + '|' + a.ts + '|' + a.subj; if (byId.has(a.id) || keys.has(k)) { dup++; continue; }
+    byId.set(a.id, a); keys.add(k); A.push(a); names.add(a.profile);
+  }
+  if (names.size > REC_IO.MAX_NAMES) return no('記録の数が多すぎます');   // 受験者ごとに読み込み・保持の計算をするので、受験者の数にも上限
+  const maxN = recIoMaxN(), T = [], tids = new Set();
+  for (const t of obj.tracks) {
+    const x = recIoTrack(t, maxN), a = x ? byId.get(x.id) : null;
+    if (!x || !a || x.info.item !== a.item) { bad++; continue; }
+    if (tids.has(x.id)) { dup++; continue; }
+    tids.add(x.id); T.push(x);
+  }
+  for (const a of A) a.hasTrack = tids.has(a.id);
+  const B = [];
+  if (obj.best) for (const nm of Object.keys(obj.best)) {
+    const v = recIoName(nm) ? obj.best[nm] : null; let ok = recIoObj(v); const o = {};
+    if (ok) for (const k of Object.keys(v)) { if (!EX_ITEMS.some((it) => it.id === k) || !recIoInt(v[k], 0, 100)) { ok = false; break; } o[k] = v[k]; }
+    if (ok) B.push([nm, o]); else bad++;
+  }
+  return { ok: true, err: '', attempts: A, tracks: T, best: B, bad, dup };
+}
+/** 重複を除く (純粋関数)。have = 既にある id、keys = 既にある「受験者|時刻|科目」。戻り値 { add, tracks, dup } (入力は変えない)。 */
+function recIoMerge(P, have, keys) {
+  const add = [], ids = new Set(); let dup = P.dup || 0;
+  for (const a of P.attempts) { if (have.has(a.id) || keys.has(a.profile + '|' + a.ts + '|' + a.subj)) { dup++; continue; } add.push(a); ids.add(a.id); }
+  return { add, tracks: P.tracks.filter((t) => ids.has(t.id)), dup };
+}
+/** 読み込んだ記録を保存へ足す。その受験者たちの読み込みを先に並べ、その後ろで (保存の列の中で) 足す。 */
+function storeImport(P) {
+  const names = new Set(P.attempts.map((a) => a.profile));
+  for (const n of names) storeLoad(n);
+  const job = store.chain.then(() => storeImportRun(P, names));
+  store.chain = job.then(() => 0, () => 0); store.pend = job;
+  return job;
+}
+async function storeImportRun(P, names) {
+  await storeOpen();
+  const have = new Set(), keys = new Set();
+  if (store.mode === 'idb') { try { for (const k of await idbP(store.db.transaction('attempts', 'readonly').objectStore('attempts').getAllKeys())) have.add(k); } catch (e) { storeFallback(e); } }
+  for (const k of store.mem.a.keys()) have.add(k);
+  for (const rows of store.cache.values()) for (const s of rows) { have.add(s.id); keys.add(s.profile + '|' + s.ts + '|' + s.subj); }
+  const M = recIoMerge(P, have, keys), trOf = new Map(M.tracks.map((t) => [t.id, t])), putA = [], putT = [], delS = [], delT = [], upd = [], byName = new Map();
+  for (const a of M.add) { const L = byName.get(a.profile); if (L) L.push(a); else byName.set(a.profile, [a]); }   // 受験者ごとに分ける (受験者 × 行 の繰り返しをしない)
+  let dropped = 0;
+  for (const [n, mine] of byName) {                            // 受験者ごとに 足した後の列へ保持の規則を当てる (上限を超える古い行・軌跡は残さない。既にある古い行も保存と同じ規則で消える)
+    const arr = (store.cache.get(n) || []).concat(mine).sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1)), byId = new Map(arr.map((x) => [x.id, x]));
+    const { dropS, dropT } = recRetain(arr), dS = new Set(dropS), dT = new Set(dropT), nw = new Set(mine.map((a) => a.id));
+    for (const a of mine) { if (dS.has(a.id)) { dropped++; continue; } const t = trOf.get(a.id); a.hasTrack = !!t && !dT.has(a.id); putA.push(a); if (a.hasTrack) putT.push(t); }
+    for (const id of dropS) if (!nw.has(id)) { delS.push(id); dropped++; }
+    for (const id of dropT) if (!nw.has(id) && !dS.has(id)) { const s = byId.get(id); if (s) { s.hasTrack = false; upd.push(s); } delT.push(id); }
+  }
+  if (store.mode === 'idb' && (putA.length || delS.length || delT.length)) {
+    try {
+      const tx = store.db.transaction(['attempts', 'tracks'], 'readwrite'), A = tx.objectStore('attempts'), T = tx.objectStore('tracks');
+      for (const a of putA) A.put(a); for (const t of putT) T.put(t);
+      for (const id of delT) T.delete(id); for (const id of delS) { A.delete(id); T.delete(id); }
+      for (const s of upd) A.put(JSON.parse(JSON.stringify(s)));
+      await idbDone(tx);
+    } catch (e) { storeFallback(e); }
+  }
+  if (store.mode !== 'idb') { for (const a of putA) store.mem.a.set(a.id, a); for (const t of putT) store.mem.t.set(t.id, t); for (const id of delT) store.mem.t.delete(id); for (const id of delS) { store.mem.a.delete(id); store.mem.t.delete(id); } for (const s of upd) store.mem.a.set(s.id, s); }
+  const dS = new Set(delS), putBy = new Map();
+  for (const a of putA) { const L = putBy.get(a.profile); if (L) L.push(a); else putBy.set(a.profile, [a]); }
+  for (const n of byName.keys()) {                             // キャッシュ (書き込みの間に足された行も残す)
+    const mine = putBy.get(n) || [];
+    store.cache.set(n, (store.cache.get(n) || []).filter((x) => !dS.has(x.id)).concat(mine).sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : 1)));
+  }
+  for (const a of putA) if (a.ts > store.lastTs) store.lastTs = a.ts;
+  store.rev++; rb.dirty = true; rb.stat = null; rb.hist = null; hud.hudInit = false;
+  return { added: putA.length, dup: M.dup, dropped, tracks: putT.length, mem: store.mode !== 'idb' };
+}
+function recIoBestMerge(B) {                                   // ベスト得点: 科目ごとに高い方を残す。戻り値 = 更新した受験者の数
+  let n = 0;
+  for (const [nm, o] of B) {
+    const key = nm === REC_GUEST ? 'mrdrone.exbest' : 'mrdrone.exbest:' + nm, cur = {}; let ch = false;
+    try { const j = JSON.parse(localStorage.getItem(key) || 'null'); if (recIoObj(j)) for (const it of EX_ITEMS) if (Number.isFinite(j[it.id])) cur[it.id] = clamp(j[it.id] | 0, 0, 100); } catch (e) { /* 読めなければ無いものとする */ }
+    for (const it of EX_ITEMS) if (recIoHas(o, it.id) && !(cur[it.id] >= o[it.id])) { cur[it.id] = o[it.id]; ch = true; }
+    if (ch) { try { localStorage.setItem(key, JSON.stringify(cur)); n++; } catch (e) { /* 保存できない環境 */ } }
+  }
+  exBestCache = null;
+  return n;
+}
+/** 保存されている全ての記録を書き出す形に (DB の書き込み待ちが終わってから)。 */
+async function recExportAll() {
+  try { recFlush(); } catch (e) { /* 段が失敗しても保存済みの分は書き出す */ }   // 終わった直後の試行の段 (要約・圧縮・保存) を先に済ませる
+  await storeOpen(); await store.chain;
+  let A = [], T = [];
+  if (store.mode === 'idb') { const tx = store.db.transaction(['attempts', 'tracks'], 'readonly'), pa = idbP(tx.objectStore('attempts').getAll()), pt = idbP(tx.objectStore('tracks').getAll()); A = await pa; T = await pt; }   // 読めなければ例外 (書き出し失敗として知らせる)
+  const ids = new Set(A.map((s) => s.id)), tids = new Set(T.map((t) => t.id));
+  for (const s of store.mem.a.values()) if (!ids.has(s.id)) { ids.add(s.id); A.push(s); }
+  for (const rows of store.cache.values()) for (const s of rows) if (!ids.has(s.id)) { ids.add(s.id); A.push(s); }
+  for (const t of store.mem.t.values()) if (!tids.has(t.id)) { tids.add(t.id); T.push(t); }   // 容量不足でメモリだけにある軌跡も含める
+  const best = {};
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i); if (k !== 'mrdrone.exbest' && !(k && k.startsWith('mrdrone.exbest:'))) continue;
+      const nm = k === 'mrdrone.exbest' ? REC_GUEST : k.slice(15); if (!recIoName(nm)) continue;
+      const j = JSON.parse(localStorage.getItem(k) || 'null'), o = {}; if (!recIoObj(j)) continue;
+      for (const it of EX_ITEMS) if (recIoInt(j[it.id], 0, 100)) o[it.id] = j[it.id];
+      if (Object.keys(o).length) best[nm] = o;
+    }
+  } catch (e) { /* ベスト得点が読めなくても記録は書き出す */ }
+  return recExportObj(A, T, best);
+}
+/** ファイルとして保存 (ダウンロード)。この端末の中だけで、どこへも送らない。 */
+function fileSave(name, mime, body) { try { const u = URL.createObjectURL(new Blob([body], { type: mime })), a = document.createElement('a'); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 30000); return true; } catch (e) { return false; } }
+async function recExportFile() {                               // 開始画面の「記録を書き出す」。戻り値 = 知らせる文
+  const o = await recExportAll();
+  if (!o.attempts.length && !Object.keys(o.best).length) return '書き出す記録がありません';
+  const d = new Date(), p2 = (v) => String(v).padStart(2, '0'), name = 'mrdrone-records-' + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '.json';
+  return fileSave(name, 'application/json', JSON.stringify(o)) ? '記録を ' + o.attempts.length + ' 件書き出しました（' + name + '）' : '記録を書き出せませんでした';
+}
+/** 読み込む (確かめる → 重複を除いて足す → ベスト得点)。戻り値 { ok, err, added, dup, bad, dropped, tracks, best, mem }。 */
+async function recImportObj(obj) {
+  const P = recImportCheck(obj);
+  if (!P.ok) return { ok: false, err: P.err, added: 0, dup: 0, bad: 0, dropped: 0, tracks: 0, best: 0, mem: false };
+  const r = P.attempts.length ? await storeImport(P) : { added: 0, dup: P.dup, dropped: 0, tracks: 0, mem: false };
+  return { ok: true, err: '', added: r.added, dup: r.dup, bad: P.bad, dropped: r.dropped, tracks: r.tracks, best: recIoBestMerge(P.best), mem: r.mem };
+}
+function recImportMsg(r) {
+  if (!r.ok) return '記録を読み込めませんでした（' + r.err + '）';
+  const x = []; if (r.dup) x.push('重複 ' + r.dup + ' 件は飛ばしました'); if (r.bad) x.push('形式の合わない ' + r.bad + ' 件は読み込みませんでした'); if (r.dropped) x.push('保存の上限を超える古い ' + r.dropped + ' 件は残していません');
+  return (r.added ? '記録を ' + r.added + ' 件読み込みました' : '新しい記録はありませんでした') + (x.length ? '（' + x.join('。') + '）' : '') + (r.mem ? '。記録はこのセッション中のみ保存されます' : '');
+}
+async function recImportFile(f) {                              // 開始画面の「記録を読み込む」で選んだファイル。戻り値 = 知らせる文
+  if (!f || !(f.size > 0)) return '記録を読み込めませんでした（ファイルが空です）';
+  if (f.size > REC_IO.MAX_BYTES) return '記録を読み込めませんでした（ファイルが大きすぎます。' + Math.round(REC_IO.MAX_BYTES / 1048576) + ' MB まで）';
+  let obj; try { obj = JSON.parse(await f.text()); } catch (e) { return '記録を読み込めませんでした（JSON として読めません）'; }
+  return recImportMsg(await recImportObj(obj));
 }
 
 /* ---- 軌跡の圧縮 (Int16 / チャンネルごとの倍率) ---- */
@@ -7830,6 +8099,7 @@ function deskKeyDown(code, repeat, ev) {
   else if (e.code === 'KeyG') { if (world.ex) exToggleDisp(); else natToggleAtti(); }     // 試験場: 本番 ⇄ 補助表示 / 自然: 位置安定 ON/OFF
   else if (e.code === 'KeyU') { if (world.ex) exRestartHold(); }    // 試験場: やり直し
   else if (e.code === 'KeyK') { if (world.ex) exToggleHold(); }     // 試験場 (フリー練習): 位置安定 ON/OFF
+  else if (e.code === 'KeyJ') { if (world.ex) exRepeat(); }        // 試験場・MR試験: 試験員の直前の指示をもう一度 (字幕 + 音声)
   else if (e.code === 'Enter') mrx.enterPulse = true;
   else if (e.code === 'BracketLeft') mrxCycleScale(-1);            // MR試験 (配置中): 縮尺 / 科目 (Enter = 配置・長押しで配置し直し)
   else if (e.code === 'BracketRight') mrxCycleScale(1);
@@ -7859,7 +8129,7 @@ function padParseAxes(str) {                                 // '3,-2,0,-1' → 
 const PAD_Q = (() => { try { const q = new URLSearchParams(location.search); return { off: q.get('pad') === '0', axes: padParseAxes(q.get('padaxes')) || PAD_AXES_DEF }; } catch (e) { return { off: false, axes: PAD_AXES_DEF }; } })();
 const pad = { idx: -1, id: '', std: false, prev: [], map: PAD_Q.axes, on: !PAD_Q.off, held: [], bc: [] };   // held: ボタンの押下中として keys に入れたコード (離した時に外す) / bc: ボタン番号 → そのボタンで keys に入れたコード
 const PAD_BTN = [[0, 'KeyM'], [1, 'KeyT'], [2, 'KeyH'], [3, 'KeyY'], [4, 'KeyU'], [5, 'KeyC'], [6, 'KeyG'], [9, 'KeyN'],
-  [8, () => (rb.open || rp.on ? 'Escape' : 'Backspace')], [11, 'Space'], [12, 'ArrowUp'], [13, 'ArrowDown'], [14, 'ArrowLeft'], [15, 'ArrowRight']];   // 標準配置: A/×=自動⇄手動 B/○=離着陸 X/□=HUD Y/△=科目・風 LB=やり直し RB=視点 LT=表示切替 Start=ワールド切替 Back=終了メニュー (再生・記録ボード中は Esc = 閉じる) 右スティック押し込み=Space 十字キー=矢印キー (押している間 keys に入る = 再生の送りも同じ) (RT=呼び戻しは軸と同様に毎フレーム)
+  [8, () => (rb.open || rp.on ? 'Escape' : 'Backspace')], [10, 'KeyJ'], [11, 'Space'], [12, 'ArrowUp'], [13, 'ArrowDown'], [14, 'ArrowLeft'], [15, 'ArrowRight']];   // 標準配置: A/×=自動⇄手動 B/○=離着陸 X/□=HUD Y/△=科目・風 LB=やり直し RB=視点 LT=表示切替 Start=ワールド切替 Back=終了メニュー (再生・記録ボード中は Esc = 閉じる) 左スティック押し込み=J (試験員の指示をもう一度) 右スティック押し込み=Space 十字キー=矢印キー (押している間 keys に入る = 再生の送りも同じ) (RT=呼び戻しは軸と同様に毎フレーム)
 const PAD_XIT_CLOSE = [1, 8];                                // 終了メニュー中: B / Back = 続ける (閉じる)。終了 (xitEnd) はパッドに割り当てない (誤って終わらせないため。Enter キー / マウスで)
 /** 軸 → [左X, 左Y, 右X, 右Y] (-1..1、Y は上 = +1)。純粋関数: 範囲外の番号・NaN は 0 */
 function padAxes(gp, sp) {
@@ -9796,6 +10066,7 @@ if (DEBUG) {
     mrx, mrxw, cf, cm, exMap, cfToWorld, xrFeat, worldLabel, exLayout, setFallbackRoom, exLwMinGet: () => exLwMin, mrxMoveFrame, mrxAfterItem, mrxSetScale, mrxEnter, mrxLeave, mrxSetFrame, mrxFitEval, mrxFitUpdate, mrxConfirm, mrxReplace, mrxCycleScale, mrxCycleSubject, mrxRT, mrxXrFrame, mrxOnReset, P_MRX, WORLD_NEXT, mrxSync, mrxUpdate, collideMRX, MRX_SNAME, MRX_MAXALT, mrxPlaceHome, exCanSwitch, mrxPlacingUpdate, mrxFrame, mrxAltText, mrxFlick, mrxShow, mrxApplyDisp, mrxDrawHudPlacing,
     // --- 記録・助言・再生・記録ボード (v1.0) ---
     rec, prof, store, rp, rb, recInit, recFlush, recFrame, recAbort, recStep, recMetrics, recAdvise, recStats, recSuggest, recPack, recUnpack, recNameClean, recSetProfile, recQueue, recSummary, recFinalize, exBestKey, exBestAll, storeLoad, storeRows, storeAdd, storeOpen, storeGetTrack, storeWipe, storeFallback, recRetain, REC_EV,
+    REC_IO, recExportObj, recExportAll, recImportCheck, recImportObj, recImportMsg, recIoMerge, recIoAttempt, recIoTrack, recIoB64, recIoUnB64, storeImport, exRepeat,   // 記録の書き出し・読み込み (JSON) / 試験員の指示をもう一度
     rpStart, rpExit, rpToggle, rpSeek, rpSpeed, rpJump, rpToggleGhost, rpSample, rpIdealAt, rpCanEnter, rpPickLatest, rpFromAttempt, rpFromTrack, rpFrame, rbOpen, rbClose, rbToggle, rbSetPage, rbMove, rbClick, rbDraw, rbCycleSubj, rbReplaySel, rbStat, rbHist, recX, recRT, recRStick, recLTrig, recYBtn, recA, recB, recKey, recBusy, RP_SPEEDS, pad, padAxes, padParseAxes, padPick, readGamepad, deskKeyDown, keys, PAD_AXES_DEF, PAD_BTN, ADV: { OVERSHOOT: ADV_OVERSHOOT, ALT_BIAS: ADV_ALT_BIAS, HDG_MEAN: ADV_HDG_MEAN, F8_R: ADV_F8_R, PIR_CV: ADV_PIR_CV, EMG_REACT: ADV_EMG_REACT, LAND_V: ADV_LAND_V, ATTI_REV: ADV_ATTI_REV, TIME_SLOW: ADV_TIME_SLOW },
     // --- マルチプレイ ---
     net, align, cal, sharedSp, sFL, lFS, spec, dbg, LITE, PALETTE, raud, netJoin, netLeave, netOnLocalReset, netRescan, netTickBody, specLayout, calToggle, calSolve, calRecord, createDrone, setDroneColor, hashRoom, sampleRemote, isAlignedWith, startSpectator, specFit, getPs, netOnData,
@@ -9846,8 +10117,8 @@ const UI_HAND = 'コントローラーなし（ハンドトラッキング）の
 const UI_WARN_VR = 'VRでは周囲が見えません。その場から動かずに操作してください';
 const UI_EXAM_NOTE = '採点・合否は国交省の実地試験実施細則を基にしたアプリ独自の参考で、本番の合否を保証しません。本アプリは個人が作った非公式の練習用で、国土交通省・指定試験機関・登録講習機関とは関係がなく、講習や試験の代わりにはなりません。';   // 練習用の目安であることを開始前に伝える (類似アプリと同じ注記)
 const UI_NET_NEED = ['同じ Wi-Fi（同じネットワーク）につないだ端末どうしで飛ばします。', '全員が同じルーム名を入力してください（大文字小文字・空白も同じに）。', '接続の仲介に PeerJS の公開サーバーを使います。同じルームの参加者には機体と頭の位置が、観戦者には部屋の壁・床の形が伝わり、通信の仕組み上 IPアドレスも相手に伝わります。他の人と重ならない長めのルーム名にしてください。'];
-const UI_KB_PAD = ['ゲームパッド／USB送信機', '左右スティック = 操縦（スティックの割り当てに従う）、RT = 呼び戻し（R）。ボタンは同じキーと同じ働き: A = M、B = T、X = H、Y = Y、LB = U、RB = C、LT = G、Start = N、十字キー = 矢印キー、右スティック押し込み = Space。Back = 終了メニュー（再生・記録ボードでは閉じる）、終了メニューは B / Back で閉じる。送信機などはスティック（軸）だけ。軸の並べ替え・反転は URL に ?padaxes=0,1,2,3（- で反転）。送信機のスロットルはばねで中央に戻らないので、ホバーは中央で保持'];   // PC (XR非提示中) のみ。readGamepad
-const UI_KB_EXAM = [['T', '始動 → ↑ で離陸'], ['Y', '科目の切替'], ['M', 'お手本'], ['G', '本番 / 補助表示'], ['U', 'やり直し'], ['K', '位置安定 ON/OFF（フリー練習）'], ['B', '記録ボード'], ['P', '直前の飛行を再生（Space=再生/停止 ←→=送り ↑↓=速さ E/Q=次/前の出来事 O=お手本 Esc=終了）'], ['Backspace', '終了メニュー（Enter = 終了してメニューへ / Esc = 続ける）'], UI_KB_PAD];
+const UI_KB_PAD = ['ゲームパッド／USB送信機', '左右スティック = 操縦（スティックの割り当てに従う）、RT = 呼び戻し（R）。ボタンは同じキーと同じ働き: A = M、B = T、X = H、Y = Y、LB = U、RB = C、LT = G、Start = N、十字キー = 矢印キー、左スティック押し込み = J、右スティック押し込み = Space。Back = 終了メニュー（再生・記録ボードでは閉じる）、終了メニューは B / Back で閉じる。送信機などはスティック（軸）だけ。軸の並べ替え・反転は URL に ?padaxes=0,1,2,3（- で反転）。送信機のスロットルはばねで中央に戻らないので、ホバーは中央で保持'];   // PC (XR非提示中) のみ。readGamepad
+const UI_KB_EXAM = [['T', '始動 → ↑ で離陸'], ['Y', '科目の切替'], ['M', 'お手本'], ['G', '本番 / 補助表示'], ['U', 'やり直し'], ['K', '位置安定 ON/OFF（フリー練習）'], ['J', '試験員の指示をもう一度（字幕と音声）'], ['B', '記録ボード'], ['P', '直前の飛行を再生（Space=再生/停止 ←→=送り ↑↓=速さ E/Q=次/前の出来事 O=お手本 Esc=終了）'], ['Backspace', '終了メニュー（Enter = 終了してメニューへ / Esc = 続ける）'], UI_KB_PAD];
 const UI_KB_MR = [['WASD', '前後左右'], ['矢印キー', '上下・旋回'], ['T', '離着陸'], ['M', '自動 ⇄ 手動'], ['R', '呼び戻し'], ['H', 'HUD表示'], ['V', 'ドローン視点'], ['N', 'ワールド切替'], ['Backspace', '終了メニュー（Enter = 終了してメニューへ / Esc = 続ける）'], ['ドラッグ', '視点'], UI_KB_PAD];
 const UI_KB_VIEW = [['ドラッグ', '回転'], ['ホイール', 'ズーム'], ['右ドラッグ / Shift+ドラッグ', '移動'], ['F', '全体表示'], ['T', '真上'], ['N', 'MR部屋 → VR自然 → 試験場の表示切替'], ['1〜9, 0 / 名簿の行', '追尾'], ['Esc', '追尾解除']];
 const UI_MR_ROWS = [['A', '自動 ⇄ 手動の切替'], ['B', '離陸 / 着陸'], ['右トリガー長押し', '手元へ呼び戻し'], ['X', 'HUD表示の切替'], ['左トリガー', 'ドローン視点のモニター'], UI_SWITCH, UI_EXIT];
@@ -9898,6 +10169,11 @@ const UI_MODES = {
     if (!nm) { try { nm = localStorage.getItem('mrdrone.pilotname') || ''; } catch (e) { nm = ''; } }
     nameEl.value = nm ? recNameClean(nm) === REC_GUEST ? '' : recNameClean(nm) : ''; recSetProfile(nm, false); }
   nameEl.addEventListener('input', () => { recSetProfile(nameEl.value, true); });
+  { const expB = document.getElementById('recExp'), impB = document.getElementById('recImp'), fileEl = document.getElementById('recFile');   // 記録の書き出し・読み込み (JSON ファイル。この端末の中だけ。結果は開始画面の知らせ欄へ)
+    const busy = (b) => { expB.disabled = impB.disabled = b; };
+    expB.addEventListener('click', async () => { busy(true); msgEl.textContent = ''; try { msgEl.textContent = await recExportFile(); } catch (e) { msgEl.textContent = '記録を書き出せませんでした'; } busy(false); });
+    impB.addEventListener('click', () => { fileEl.value = ''; fileEl.click(); });
+    fileEl.addEventListener('change', async () => { const f = fileEl.files && fileEl.files[0]; if (!f) return; busy(true); msgEl.textContent = '記録を読み込んでいます…'; try { msgEl.textContent = await recImportFile(f); } catch (e) { msgEl.textContent = '記録を読み込めませんでした'; } busy(false); fileEl.value = ''; }); }
   let roomInit = URL_START.room;                                                                                      // ?room= を優先
   if (!roomInit) { try { roomInit = localStorage.getItem(ROOM_KEY) || ''; } catch (e) { roomInit = ''; } }          // 次に前回の値 (ストレージ不可でも動く)。使うのは みんなで / 観戦 の時だけ
   roomEl.value = roomInit.slice(0, 40);
