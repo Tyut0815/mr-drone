@@ -24,7 +24,7 @@
   button:disabled { opacity:.5; cursor:default; }
   #msg { margin:14px 0 0; font-size:14px; line-height:1.6; color:#ffd479; min-height:1em; }
   #nameWrap { margin:0 0 14px; }
-  #nameWrap label, #windWrap label { display:block; font-size:13px; color:var(--muted); margin:0 0 6px; }
+  #nameWrap label, #windWrap label, #capWrap label { display:block; font-size:13px; color:var(--muted); margin:0 0 6px; }
   #pilotname { width:100%; box-sizing:border-box; padding:12px 14px; border-radius:12px; border:1px solid #ffffff33; background:#0b0f14aa; color:var(--fg); font-size:16px; font-family:inherit; }
   #pilotname:focus { outline:2px solid var(--accent); outline-offset:1px; }
   #recIo { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0 0; }   /* 記録の書き出し・読み込み (試験場・MR試験。受験者名の下) */
@@ -64,8 +64,8 @@
   #roster.top .keys { display:none; }
   #stickWrap { margin:0 0 14px; }
   #stickWrap label { display:block; font-size:13px; color:var(--muted); margin:0 0 6px; }
-  #stickmode, #windsel { width:100%; box-sizing:border-box; padding:11px 12px; border-radius:12px; border:1px solid #ffffff33; background:#0b0f14aa; color:var(--fg); font-size:16px; font-family:inherit; }
-  #stickmode:focus, #windsel:focus { outline:2px solid var(--accent); outline-offset:1px; }
+  #stickmode, #windsel, #capsel { width:100%; box-sizing:border-box; padding:11px 12px; border-radius:12px; border:1px solid #ffffff33; background:#0b0f14aa; color:var(--fg); font-size:16px; font-family:inherit; }
+  #stickmode:focus, #windsel:focus, #capsel:focus { outline:2px solid var(--accent); outline-offset:1px; }
   #comfortWrap { margin:0 0 14px; }
   #comfortWrap label.chk { display:flex; align-items:center; gap:12px; font-size:16px; line-height:1.4; color:var(--fg); cursor:pointer; padding:6px 0; }
   #comfortWrap input[type=checkbox] { flex:0 0 24px; width:24px; height:24px; margin:0; accent-color:var(--accent); cursor:pointer; }
@@ -122,7 +122,7 @@
   #kBody tbody th { width:30%; }
   #kBody .note { margin:8px 0 0; }
   #kBody p { margin:0 0 8px; font-size:14.5px; line-height:1.65; }
-  #windWrap { margin:0 0 14px; }
+  #windWrap, #capWrap { margin:0 0 14px; }
   @media (min-width:880px) { .cols { grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); } }
   @media (max-width:640px) {
     #start { padding:10px; }
@@ -198,6 +198,7 @@
                 <p id="roomHint"></p></div>
               <div id="stickWrap"><label for="stickmode">スティックの割り当て（全ワールド共通）</label><select id="stickmode"><option value="2">モード2：左＝上昇下降・旋回 / 右＝前後・左右</option><option value="1">モード1：左＝前後・旋回 / 右＝上昇下降・左右</option></select></div>
               <div id="windWrap"><label for="windsel">風（VR）</label><select id="windsel"><option value="0">無風</option><option value="1">弱（自然 平均 1.0 m/s・試験場 0.3 m/s・既定）</option><option value="2">中（自然 平均 2.5 m/s・試験場 0.8 m/s）</option><option value="3">強（自然 平均 4.0 m/s・試験場 2.0 m/s）</option></select></div>
+              <div id="capWrap"><label for="capsel">字幕の大きさ（試験員の指示）</label><select id="capsel"><option value="0">標準</option><option value="1">大</option><option value="2">特大</option></select></div>
               <div id="comfortWrap"><label class="chk" for="comfortsel"><input id="comfortsel" type="checkbox" checked aria-describedby="comfortHint"><span>一人称の快適モード（酔い軽減）</span></label>
                 <p id="comfortHint">一人称（機体目線）の時だけ働きます。操縦を最大速度の約5割・旋回の約5割に抑えてなめらかにし、視界の周りを暗くします。操縦者目線は変わりません。</p></div>
             </div>
@@ -4772,6 +4773,15 @@ function exNotice(txt) { ex.notice = txt; ex.noticeT = 3; }
 /* ---- 表示用の文面 ---- */
 const exMMSS = (s) => { s = Math.max(0, Math.ceil(s)); return ((s / 60) | 0) + ':' + String(s % 60).padStart(2, '0'); };
 const exRem = () => (ex.free ? 0 : ex.res ? Math.max(0, ex.limit - ex.endT) : Math.max(0, ex.limit - (ex.started ? ex.t : 0)));
+/** 時間の目安 (v1.7。表示だけで判定・得点・記録には使わない): 経過 / 科目の制限時間 (EX_ITEMS[].limit。超えると exStep が「制限時間超過」で不合格)。
+ *  st: 0=通常 / 1=残り2割 (EX_PACE_WARN 以上。「残りわずか」) / 2=超過 (経過 > 制限。exStep の判定と同じ「>」)。経過は切り捨て、超過だけ切り上げで出す。不正な値は null。 */
+const EX_PACE_WARN = 0.8;
+function exPaceOf(t, limit) {
+  if (typeof t !== 'number' || typeof limit !== 'number' || !Number.isFinite(t) || !Number.isFinite(limit) || limit <= 0) return null;
+  const el = Math.max(0, t), r = el / limit, st = el > limit ? 2 : r >= EX_PACE_WARN ? 1 : 0, mm = exMMSS(st === 2 ? el : Math.floor(el)) + ' / 制限 ' + exMMSS(limit);
+  return { el, lim: limit, r, st, txt: (st === 2 ? '時間超過 ' : st === 1 ? '残りわずか ' : '経過 ') + mm };
+}
+const exPace = () => (ex.free || ex.res || !ex.started ? null : exPaceOf(ex.t, ex.limit));   // 試験中 (最初の指示の後・結果の前) だけ。フリー練習は制限時間なし
 const exPassOf = (i) => EX_PASS[EX_ITEMS[i].grade] || 0;
 /** [指示, 補足] */
 function exInstr() {
@@ -4847,12 +4857,15 @@ function exDrawHud() {
     x.fillStyle = '#c0392b'; x.fillRect(bx, by, bwid, 8); x.fillStyle = '#d4a017'; x.fillRect(cx - 0.5 * sc, by, 1.0 * sc, 8); x.fillStyle = '#2e9e63'; x.fillRect(cx - 0.3 * sc, by, 0.6 * sc, 8);
     const mx = cx + clamp(dev, -1.5, 1.5) * sc; x.fillStyle = '#fff'; x.fillRect(mx - 3, by - 3, 6, 14);
   }
+  const pc = ex.disp === 1 ? exPace() : null, pcCol = pc ? (pc.st === 2 ? '#ff8a7a' : pc.st === 1 ? '#ffb14a' : '#9fb3c8') : '';   // 時間の目安 (補助表示だけ。目標高度の左 / 無い時は右端。表示だけで判定には使わない)
+  if (pc) { x.fillStyle = pcCol; x.textAlign = 'right'; fitText(x, pc.txt, hasTgt ? 404 : 494, 66, hasTgt ? 160 : 240, 15, 10, pc.st > 0); x.textAlign = 'left'; }
   // 位置安定 / 表示 / 残り時間 / 得点
   const pill = (px, pw, col, txt, tc) => { x.fillStyle = col; exRR(x, px, 104, pw, 28, 9); x.fill(); x.fillStyle = tc || '#fff'; x.textAlign = 'center'; fitText(x, txt, px + pw / 2, 107, pw - 8, 20, 11, true); x.textAlign = 'left'; };
   pill(18, 150, sim.mode === MODE_AUTO ? 'rgba(90,110,200,0.96)' : ex.hold ? 'rgba(36,150,92,0.96)' : 'rgba(224,132,24,0.96)', sim.mode === MODE_AUTO ? 'お手本飛行' : '位置安定 ' + (ex.hold ? 'ON' : 'OFF'));
   pill(174, 96, ex.disp === 1 ? 'rgba(58,123,213,0.96)' : 'rgba(90,96,108,0.96)', ex.disp === 1 ? '補助表示' : '本番表示');
   const rem = exRem();
   pill(276, 108, 'rgba(40,50,64,0.96)', ex.free ? 'フリー' : '残 ' + exMMSS(rem), !ex.free && rem < 30 && ex.started ? '#ff9a7a' : '#fff');
+  if (pc) { x.fillStyle = 'rgba(255,255,255,0.18)'; x.fillRect(284, 128, 92, 3); x.fillStyle = pcCol; x.fillRect(284, 128, Math.round(92 * Math.min(1, pc.r)), 3); }   // 残り時間の枠の下端に経過の細い棒
   pill(390, 104, 'rgba(40,50,64,0.96)', ex.free ? '判定なし' : '残 ' + ex.score + ' 点', ex.free ? '#9fb3c8' : ex.score >= exPassOf(ex.item) ? '#7dffb0' : '#ff9a7a');
   // 指示 (最大) と補足
   const ins = exInstr();
@@ -4941,28 +4954,93 @@ function exBoardTick(dt) {
 }
 
 /* ---- 字幕 (頭に固定): 視界の下寄りに出て数秒で消える ---- */
-let exCapMesh = null, exCapDrawn = '', exCapKind = -1, exCapCtx = null, exCapTex = null;
+/** 字幕の大きさ (v1.7): 0=標準 / 1=大 / 2=特大。開始画面 (#capsel。保存: localStorage 'mrdrone.capsize') / ?cap=0|1|2 (保存より優先)。
+ *  板の幅 (0.9 m) と上端の位置は同じで、文字を大きくして行を増やす (大・特大は 3 行まで折り返す)。キャンバスの高さ = 上下の余白 + 行の高さ × 行数の上限。 */
+const CAP_SZ = Object.freeze([Object.freeze({ big: 64, small: 50, lh: 74, n: 2 }), Object.freeze({ big: 80, small: 64, lh: 92, n: 3 }), Object.freeze({ big: 96, small: 80, lh: 108, n: 3 })]);   // [1行の時の字, 折り返す時の字, 行の高さ, 行数の上限] (px)。標準は従来の値
+const CAP_SZ_NAME = Object.freeze(['標準', '大', '特大']);
+const CAP_W = 1024, CAP_PAD = 14, CAP_MAXW = 976, CAP_MIN = 30, CAP_TOP = -0.34 + 0.45 * 176 / 1024;   // キャンバスの幅 / 上下の余白 / 文字の幅の上限 / 大・特大で縮める下限 [px] / 板の上端 (カメラ基準 [m]。標準の板と同じ)
+const capSzLv = (v) => { const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : typeof v === 'number' ? v : NaN; return n === 0 || n === 1 || n === 2 ? n : -1; };
+let capSize = 0;
+const CAP_BRK_AFTER = '、。，．：；！？　 ）」』', CAP_BRK_BEFORE = '（「『→', CAP_NO_HEAD = '、。，．：；！？）」』ー';
+/** 文字単位の折り返し (描かない): 幅 W に収まる所まで詰め、行の後ろ4割に句読点・空白・（ → の区切りがあればそこで切る。行頭に句読点・閉じ括弧を置かない。meas(文字列, px) = 太字の幅。 */
+function capWrap(s, W, px, meas) {
+  const out = []; let i0 = 0;
+  while (i0 < s.length) {
+    let i = i0 + 1;
+    while (i < s.length && meas(s.slice(i0, i + 1), px) <= W) i++;   // s[i0..i) が収まる最長 (1文字は必ず入れる)
+    if (i >= s.length) { out.push(s.slice(i0).trim()); break; }
+    let cut = i;
+    for (let k = i; k > i0 + Math.ceil((i - i0) * 0.6); k--) if (CAP_BRK_AFTER.indexOf(s[k - 1]) >= 0 || CAP_BRK_BEFORE.indexOf(s[k]) >= 0) { cut = k; break; }
+    if (cut === i && CAP_NO_HEAD.indexOf(s[cut]) >= 0 && cut - 1 > i0) cut--;
+    out.push(s.slice(i0, cut).trim()); i0 = cut; while (s[i0] === ' ' || s[i0] === '　') i0++;
+  }
+  return out;
+}
+/** 字幕の割り付け (描かない。テスト用に純粋): { lv, n, lh, h (背景の高さ), H (キャンバスの高さ), lines: [{ t, px, y }] }。
+ *  1 行 (大きい字) → 1 行 (小さい字。大・特大はその間で入る最大の字) → 標準は従来 (exText2) と同じ 2 行の分け方 / 大・特大は小さい字で 3 行まで折り返し、入らなければ CAP_MIN まで字を縮める。どの行も幅 CAP_MAXW に収まる。 */
+function capLayout(txt, lv, meas) {
+  const P = CAP_SZ[lv] || CAP_SZ[0], W = CAP_MAXW, s = String(txt || ''), H = CAP_PAD * 2 + P.n * P.lh;
+  const res = (lines) => ({ lv: CAP_SZ[lv] ? lv : 0, n: P.n, lh: P.lh, h: CAP_PAD * 2 + Math.max(2, lines.length) * P.lh, H, lines });
+  const fit = (t, px, min) => { while (px > min && meas(t, px) > W) px--; return px; };   // fitText と同じ縮め方
+  if (meas(s, P.big) <= W) return res([{ t: s, px: P.big, y: CAP_PAD + (P.lh * 2 - P.big) / 2 - 2 }]);
+  if (meas(s, P.small) <= W) { const px = lv > 0 && CAP_SZ[lv] ? fit(s, P.big, P.small) : P.small; return res([{ t: s, px, y: CAP_PAD + (P.lh * 2 - px) / 2 - 2 }]); }
+  if (!(lv > 0) || !CAP_SZ[lv]) {                                // 標準: exText2 と同じ (中央に近い区切りで 2 行。各行は 14px まで縮める)
+    const n = s.length, mid = n / 2; let cut = -1, bd = 1e9;
+    for (let i = 1; i < n - 1; i++) { const c = s[i]; let k = -1; if ('、：。 　'.indexOf(c) >= 0) k = i + 1; else if (c === '（' || c === '→') k = i; if (k > 0 && Math.abs(k - mid) < bd) { bd = Math.abs(k - mid); cut = k; } }
+    if (cut < 0 || bd > n * 0.3) cut = Math.ceil(mid);
+    return res([s.slice(0, cut).trim(), s.slice(cut).trim()].map((t, i) => ({ t, px: fit(t, P.small, 14), y: CAP_PAD + i * P.lh })));
+  }
+  for (let px = P.small; px >= CAP_MIN; px -= 2) {
+    const L = capWrap(s, W, px, meas);
+    if (L.length <= P.n) return res(L.map((t, i) => ({ t, px, y: CAP_PAD + i * P.lh + (P.lh - px) / 2 - 2 })));
+  }
+  const L = capWrap(s, W, CAP_MIN, meas), head = L.slice(0, P.n - 1), rest = L.slice(P.n - 1).join('');   // それでも入らない: 最後の行に残りを詰めて縮める
+  return res(head.concat([rest]).map((t, i) => { const px = i < P.n - 1 ? CAP_MIN : fit(t, CAP_MIN, 8); return { t, px, y: CAP_PAD + i * P.lh + (P.lh - px) / 2 - 2 }; }));
+}
+let exCapMesh = null, exCapDrawn = '', exCapKind = -1, exCapLv = -1, exCapCtx = null, exCapTex = null;
+const capMeas = (t, px) => { exCapCtx.font = 'bold ' + px + 'px sans-serif'; return exCapCtx.measureText(t).width; };
+/** 字幕の大きさを選ぶ (0..2)。保存できる環境では次回も同じ。字幕が出ている間に変えても次のフレームで描き直す。 */
+function capSizeSet(n, save) {
+  n = capSzLv(n); if (n < 0) return false;
+  capSize = n;
+  if (save) { try { localStorage.setItem('mrdrone.capsize', String(n)); } catch (e) { /* 保存できない環境 */ } }
+  const el = typeof document !== 'undefined' ? document.getElementById('capsel') : null; if (el) el.value = String(n);
+  return true;
+}
 function exCapInit() {
   if (exCapMesh) return;
-  const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 176; exCapCtx = cv.getContext('2d');
+  const cv = document.createElement('canvas'); cv.width = CAP_W; cv.height = 176; exCapCtx = cv.getContext('2d');
   exCapTex = new THREE.CanvasTexture(cv); exCapTex.colorSpace = THREE.SRGBColorSpace;
   exCapMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.9 * 176 / 1024), new THREE.MeshBasicMaterial({ map: exCapTex, transparent: true, depthTest: false, depthWrite: false, toneMapped: false, opacity: 0 }));
   exCapMesh.position.set(0, -0.34, -0.9); exCapMesh.renderOrder = 997; exCapMesh.frustumCulled = false; exCapMesh.visible = false; exCapMesh.name = 'exCaption';   // 位置: 視線の約 21° 下 (上端で約 16° 下)。機体を見ている時に、機体とHの円に重ならない
   camera.add(exCapMesh);
 }
+/** 字幕のキャンバスを描く (今の字幕の大きさで)。大きさが変わればキャンバスとテクスチャを作り直し、板を下へ伸ばす。割り付けを返す。 */
+function exCapDraw(txt, kind) {
+  exCapInit();
+  const P = CAP_SZ[capSize], H = CAP_PAD * 2 + P.n * P.lh;
+  if (exCapCtx.canvas.height !== H) {                            // 高さが変わる: テクスチャの GPU の領域を作り直す (確保済みの大きさは変えられない)
+    exCapCtx.canvas.height = H; exCapTex.dispose(); exCapMesh.scale.y = H / 176;   // (掲示板の作り直しと同じ: dispose して次の描画で新しい大きさで確保し直す)
+  }
+  const x = exCapCtx, L = capLayout(txt, capSize, capMeas);
+  x.clearRect(0, 0, CAP_W, H);
+  x.fillStyle = kind === 1 ? 'rgba(70,36,8,0.88)' : 'rgba(8,20,40,0.88)'; exRR(x, 4, 4, CAP_W - 8, L.h - 8, 28); x.fill();
+  x.strokeStyle = kind === 1 ? 'rgba(255,170,70,0.95)' : 'rgba(120,180,255,0.95)'; x.lineWidth = 5; x.stroke();
+  x.textBaseline = 'top'; x.textAlign = 'center'; x.fillStyle = kind === 1 ? '#ffd9a0' : '#ffffff';
+  for (const ln of L.lines) { x.font = 'bold ' + ln.px + 'px sans-serif'; x.fillText(ln.t, CAP_W / 2, ln.y); }
+  x.textAlign = 'left'; exCapTex.needsUpdate = true;
+  return L;
+}
 function exCapUpdate() {
   exCapInit();
   const c = ex.cap, show = world.ex && c.t > 0 && !spec.on;
   if (!show) { exCapMesh.visible = false; return; }
-  if (c.kind !== exCapKind || c.txt !== exCapDrawn) {             // (字幕が出ている間、毎フレーム文字列を作らない)
-    exCapKind = c.kind; exCapDrawn = c.txt; const x = exCapCtx;
-    x.clearRect(0, 0, 1024, 176);
-    x.fillStyle = c.kind === 1 ? 'rgba(70,36,8,0.88)' : 'rgba(8,20,40,0.88)'; exRR(x, 4, 4, 1016, 168, 28); x.fill();
-    x.strokeStyle = c.kind === 1 ? 'rgba(255,170,70,0.95)' : 'rgba(120,180,255,0.95)'; x.lineWidth = 5; x.stroke();
-    x.textBaseline = 'top'; x.textAlign = 'center'; x.fillStyle = c.kind === 1 ? '#ffd9a0' : '#ffffff';
-    exText2(x, c.txt, 512, 14, 976, 64, 50, 74); x.textAlign = 'left';
-    exCapTex.needsUpdate = true;
+  if (c.kind !== exCapKind || c.txt !== exCapDrawn || capSize !== exCapLv) {   // (字幕が出ている間、毎フレーム文字列を作らない)
+    exCapKind = c.kind; exCapDrawn = c.txt; exCapLv = capSize; exCapDraw(c.txt, c.kind);
   }
+  const hh = 0.9 * exCapCtx.canvas.height / 1024; let y = CAP_TOP - hh / 2;   // 上端は標準と同じ。下へ伸びる
+  if (!renderer.xr.isPresenting) { const lim = -0.9 * Math.tan(camera.fov * Math.PI / 360) * 0.95; if (y - hh / 2 < lim) y = lim + hh / 2; }   // PC (縦の視野 60°) では画面の下端からはみ出さないように持ち上げる
+  exCapMesh.position.y = y;
   exCapMesh.visible = true; exCapMesh.material.opacity = clamp(c.t / 0.8, 0, 1);
 }
 
@@ -10062,6 +10140,11 @@ if (DEBUG) {
     ex, exw, EX_COURSES, EX_ITEMS, EX_TXT, TX, EXP, EX_PASS, EX_RUN, EX_ATL, exDump, exCellPos, exOrigin, exOwnSlot, exPlan, exRestart, exEnter, exLeave, exStep, exZone, exZoneRaw, exWindAt, exSetWind, exCycleWind, exSpeak, exJudgeFail, vrRigResnap, exArmToggle, exCycleItem, exToggleHold, exToggleDisp, exRestartHold, exDemoToggle, exDemoStop, exSyncCells, exDrawHud, exBoardData, exBoardTick, exFrame, exAtti, exInstr, exRem, exDemoCommands, exBuildWorld, exAvatar, exTxId, exHudSig, exPlaceAtHome, exResetDrone, exLanded, exYBtn, exY, exLTrig, exL, exSetItem, exFinish, exTrigger, exBegin, exDone, EX_RES_NAME, pilotScaleUpdate, worldId, vrPilotSpot, vrRigPilot, exPost, exPre, exFault, exFail, exBestAll, exTopFaults, exRunLine, exSay, exAnnounce, exToast, exApplyDisp, exCapUpdate, exBoardDraw, exBestSave, EX_VOICE, exSolo() { return net.on; },
     get yawCmd() { return yawCmd; }, get xrSession() { return xrSession; }, get placed() { return placed; },
     setLeftGrip(g) { hud.leftGrip = g; },
+    // --- 時間の目安・字幕の大きさ (v1.7) ---
+    EX_PACE_WARN, exPaceOf, exPace, CAP_SZ, CAP_SZ_NAME, CAP_MAXW, capSzLv, capSizeSet, capWrap, capLayout, exCapDraw,
+    capSizeGet: () => capSize, get capSize() { return capSize; }, set capSize(n) { capSizeSet(n, false); },
+    exCapLayout(txt, lv) { exCapInit(); return capLayout(txt, lv === undefined ? capSize : lv, capMeas); },   // 本物のキャンバスで測った割り付け
+    get exCapMesh() { return exCapMesh; }, get exCapCv() { return exCapCtx ? exCapCtx.canvas : null; },
     // --- MR試験 ---
     mrx, mrxw, cf, cm, exMap, cfToWorld, xrFeat, worldLabel, exLayout, setFallbackRoom, exLwMinGet: () => exLwMin, mrxMoveFrame, mrxAfterItem, mrxSetScale, mrxEnter, mrxLeave, mrxSetFrame, mrxFitEval, mrxFitUpdate, mrxConfirm, mrxReplace, mrxCycleScale, mrxCycleSubject, mrxRT, mrxXrFrame, mrxOnReset, P_MRX, WORLD_NEXT, mrxSync, mrxUpdate, collideMRX, MRX_SNAME, MRX_MAXALT, mrxPlaceHome, exCanSwitch, mrxPlacingUpdate, mrxFrame, mrxAltText, mrxFlick, mrxShow, mrxApplyDisp, mrxDrawHudPlacing,
     // --- 記録・助言・再生・記録ボード (v1.0) ---
@@ -10140,12 +10223,12 @@ const UI_MODES = {
     desc: ['写真素材を使った、草原と湖と森が広がる景色の中を、VRで自由に飛行します。', '離着陸場に立って機体を目で追う「操縦者目線」と、機体からの「一人称」を切り替えられます。', '風の強さと位置安定（ON/OFF）で、飛ばし心地を変えられます。一人称は「快適モード」（既定ON）で、速さと旋回を抑え、視界の周りを暗くして酔いにくくします。'],
     need: [UI_WARN_VR, '広めの場所で、周囲の安全を確認してから開始してください。', '酔いやすい人は、操縦者目線（既定）で飛ばしてください。一人称では快適モードをONのままにしてください。', UI_HAND],
     ctl: (sm) => uiStickRows(sm).concat(UI_NAT_ROWS), kb: UI_KB_MR.concat([['G', '位置安定 ON/OFF'], ['Y', '風の強さ（無風 → 弱 → 中 → 強）'], ['C', '視点（操縦者目線 ⇄ 一人称。一人称は快適モードで速さ・旋回を抑えます）']]), more: [] },
-  exam: { kind: 'VR', world: 2, room: false, fields: ['name', 'stick', 'wind'], pcFields: ['name', 'wind'], start: 'VRを開始',
+  exam: { kind: 'VR', world: 2, room: false, fields: ['name', 'stick', 'wind', 'cap'], pcFields: ['name', 'wind', 'cap'], start: 'VRを開始',
     desc: ['無人航空機操縦士（一等・二等）の実地試験で出される6科目を、VRの練習場で練習します。', '地面に立ち、試験員の指示（音声と字幕）に従って飛ばします。', '判定のある試験は 1 回ごとに記録され、終了後に自動のアドバイスが出ます（公式の採点・指導ではありません）。'],
     need: [UI_WARN_VR, 'コントローラーが必要です。', '記録は受験者名ごとに分かれます（空欄は「ゲスト」）。', '広めの場所で、周囲の安全を確認してから開始してください。', UI_EXAM_NOTE],
     ctl: (sm) => uiStickRows(sm).concat(UI_EXAM_ROWS), kb: UI_KB_EXAM,
     more: [['左Y長押し', 'フリー練習: 位置安定 ON/OFF'], ['A', 'フリー練習: 風の強さ'], ['再生中', '右スティック左右 = 送り / 上下 = 速さ / A = 次の減点 / 左Y = 前の出来事 / 左トリガー = お手本 / B = 終了'], ['記録ボード中', '右スティック左右 = ページ / 上下 = 選択 / 右トリガー = 再生 / B = 閉じる']] },
-  mrexam: { kind: 'MR', world: 3, room: false, fields: ['name', 'stick', 'wind'], pcFields: ['name', 'wind'], start: 'MRを開始',
+  mrexam: { kind: 'MR', world: 3, room: false, fields: ['name', 'stick', 'wind', 'cap'], pcFields: ['name', 'wind', 'cap'], start: 'MRを開始',
     desc: ['現実の部屋の床に、実地試験の6科目のコースを縮尺（原寸・3/4・1/2・1/3）で描き、立った位置から目視で飛ばして練習します。', '受験者の位置に立ってコースの正面を向き、右トリガーで配置します。', '判定と記録は試験場（VR）と同じです。'],
     need: ['必要な広さ: 原寸 21m×15m、3/4 で 15.75m×11.25m、1/2 で 10.5m×7.5m、1/3 で 7m×5m。', 'コントローラーが必要です。', '壁や家具に重なると、赤い枠と警告が出ます。', '広めの場所で、周囲の安全を確認してから開始してください。', UI_EXAM_NOTE],
     ctl: (sm) => uiStickRows(sm).concat(UI_MRX_ROWS), kb: [['Enter', '配置（長押しで配置し直し）'], ['[ ]', '縮尺'], [', .', '科目']].concat(UI_KB_EXAM, [['矢印キー / WASD', '飛行（試験場と同じ）']]),
@@ -10187,6 +10270,11 @@ const UI_MODES = {
     if (exWindLv(wv) < 0) { try { wv = localStorage.getItem('mrdrone.wind') || ''; } catch (e) { wv = ''; } }
     exSetWind(exWindLv(wv) < 0 ? C.EX_WIND_DEFAULT : exWindLv(wv), false); }
   windEl.addEventListener('change', () => { exSetWind(windEl.value, true); });
+  const capEl = document.getElementById('capsel');           // 字幕の大きさ: ?cap=0|1|2 → 前回の値 → 標準。選び直したら保存
+  { let cv = ''; try { cv = new URLSearchParams(location.search).get('cap') || ''; } catch (e) { cv = ''; }
+    if (capSzLv(cv) < 0) { try { cv = localStorage.getItem('mrdrone.capsize') || ''; } catch (e) { cv = ''; } }
+    capSizeSet(capSzLv(cv) < 0 ? 0 : capSzLv(cv), false); }
+  capEl.addEventListener('change', () => { capSizeSet(capEl.value, true); });
   const comfortEl = document.getElementById('comfortsel');   // 一人称の快適モード: ?comfort=0|1 → 前回の値 → ON (comfort の初期値は定義の所で決まる)。選び直したら保存
   comfortEl.checked = comfort.on;
   comfortEl.addEventListener('change', () => { comfortSet(comfortEl.checked, true); });
@@ -10204,7 +10292,7 @@ const UI_MODES = {
   const nameOf = (id) => { const c = cardOf(id); const n = c && c.querySelector('.nm'); return n ? n.textContent : id; };
   const dTitle = $('dTitle'), dKind = $('dKind'), dDesc = $('dDesc'), dNeed = $('dNeed'), dCtl = $('dCtl'), dCtlNote = $('dCtlNote'), dCtlH = $('dCtlH'), dCtlTh1 = $('dCtlTh1'), dSet = $('dSet');
   const roomHint = $('roomHint'), backBtn = $('back');
-  const wraps = { name: $('nameWrap'), room: $('roomWrap'), stick: $('stickWrap'), wind: $('windWrap'), comfort: $('comfortWrap') };
+  const wraps = { name: $('nameWrap'), room: $('roomWrap'), stick: $('stickWrap'), wind: $('windWrap'), cap: $('capWrap'), comfort: $('comfortWrap') };
   let cur = null, screen = 'menu', starting = false;
   const isPC = !supported;
   if (supported) { const wc = cardOf('watch'); if (wc) wc.hidden = true; }   // 観戦はPC専用 (Quest では出さない)

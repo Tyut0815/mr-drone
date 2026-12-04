@@ -1757,6 +1757,170 @@ async function recio(ctx) {
   });
 }
 
+// ---------------------------------------------------------------- pace: 試験の時間の目安 (v1.7。HUD の「経過 / 制限」) と 字幕の大きさ (開始画面・?cap=・保存)
+// 時間の目安は表示だけ (判定・得点・ex.log に触れない)。字幕は 標準 / 大 / 特大 のどれでも、どの行も板の幅に収まり、板の外に描かない
+const CAP_LONG = [
+  '不合格です。8の字飛行で設定された円の中心を含まずに周回', '不合格です。墜落（接地の衝撃が大きすぎます）', '不合格です。物件（パイロン等）への衝突', '不合格です。制限時間超過',
+  '−5 次の移動地点まで継続的に機首が指示と異なる方向（四分円にわたり 45° 超）', '−5 指示と異なる手順・方向（回転が遅い（1回転 35 秒。目安は約20秒））', '−5 ホバリング及び着陸時に直径2mの円状区画から逸脱（接地点）',
+  'お手本飛行を始めます', '減点区画に入りました', '指示した高度と明らかに異なる高度（+1.2 m）',
+];
+async function paceFeatures(page) {
+  return page.evaluate(() => {
+    const d = window.__drone, ver = (document.getElementById('ver') || {}).textContent || '';
+    return { ver, ok: !!(d && typeof d.exPaceOf === 'function' && typeof d.exPace === 'function' && typeof d.capSizeSet === 'function' && typeof d.exCapLayout === 'function' && typeof d.exCapDraw === 'function' && document.getElementById('capsel')) };
+  });
+}
+async function reopenWith(page, ctx, query) {
+  await page.goto(`${ctx.baseUrl}/index.html${query ? '?' + query : ''}`, { waitUntil: 'load' });
+  await page.waitForFunction(() => !!document.querySelector('#modeGrid .mode') && !!window.__drone, null, { timeout: 30000 });
+  return page.evaluate(() => ({ lv: window.__drone.capSize, sel: document.getElementById('capsel').value, ls: localStorage.getItem('mrdrone.capsize') }));
+}
+/** 1P のお手本を 1 回。走っている間 約 0.2 秒ごとに exPace() を読み、同じ同期区間で exPaceOf・HUD の描画の前後の試験の状態 (点数・減点・発言の記録・結果・経過) が変わらないことを確かめる */
+async function paceDemo(page, disp) {
+  await page.evaluate((v) => { const d = window.__drone; d.ex.disp = v; d.exApplyDisp(); }, disp);
+  let stop = false;
+  const poll = (async () => {
+    const S = [];
+    while (!stop) {
+      const s = await page.evaluate(() => {
+        const d = window.__drone, e = d.ex, snap = () => JSON.stringify([e.score, e.faults.length, e.log.length, e.res, e.t, e.say, e.started, e.limit, e.cap.txt]);
+        const b = snap(), p = d.exPace(), p2 = e.started && !e.res ? d.exPaceOf(e.t, e.limit) : null;
+        let hud = 'ok'; try { d.exDrawHud(); } catch (er) { hud = String(er && er.message || er).slice(0, 80); }
+        return { p, same: b === snap() && JSON.stringify(p) === JSON.stringify(p2 && !e.free ? p2 : p), hud, t: e.t, started: e.started, res: e.res, lim: e.limit };
+      }).catch(() => null);
+      if (s) S.push(s);
+      await sleep(200);
+    }
+    return S;
+  })();
+  let r;
+  try { r = await exDemoRun(page); } finally { stop = true; }
+  const S = await poll;
+  const fin = await page.evaluate(() => { const e = window.__drone.ex; return { score: e.score, res: e.res, log: e.log.map((l) => l.txt), faults: e.faults.map((f) => `${f.fail ? '不' : '-' + f.pts} ${f.name}`), after: window.__drone.exPace() }; });
+  return { r, S, fin };
+}
+async function pace(ctx) {
+  const res = newResult();
+  return withPage(ctx, res, (c) => openWith(c, 'debug&cap=2'), async ({ page }) => {
+    const f = await paceFeatures(page);
+    if (!f.ok) { skipScenario(ctx, res, `時間の目安・字幕の大きさ (__drone.exPaceOf / capSizeSet / exCapLayout・#capsel) が無い版 (${f.ver})`); return; }
+    // (a) ?cap=2 は受け付けるが保存しない / capSizeSet の範囲 / 開始画面の選択で保存
+    const a = await page.evaluate(() => {
+      const d = window.__drone, sel = document.getElementById('capsel');
+      const o = { lv: d.capSize, sel: sel.value, ls: localStorage.getItem('mrdrone.capsize'), opts: Array.from(sel.options).map((x) => x.value + ':' + x.textContent), names: Array.from(d.CAP_SZ_NAME) };
+      o.b3 = d.capSizeSet(3); o.bn = d.capSizeSet(-1); o.bx = d.capSizeSet('x'); o.be = d.capSizeSet(''); o.bf = d.capSizeSet(1.5); o.after = d.capSize;
+      o.s0 = d.capSizeSet('0'); o.lv0 = d.capSize; o.sel0 = sel.value; o.ls0 = localStorage.getItem('mrdrone.capsize');
+      sel.value = '1'; sel.dispatchEvent(new Event('change')); o.lvUi = d.capSize; o.lsUi = localStorage.getItem('mrdrone.capsize');
+      return o;
+    });
+    res.notes.push(`(a) ?cap=2: capSize=${a.lv} #capsel=${a.sel} 保存=${a.ls} / 選択肢 ${a.opts.join(' ')} / capSizeSet(3, -1, 'x', '', 1.5)=${[a.b3, a.bn, a.bx, a.be, a.bf].join(',')} → ${a.after} / ('0')=${a.s0} → ${a.lv0} (#capsel ${a.sel0}・保存 ${a.ls0}) / 開始画面で「大」→ ${a.lvUi}・保存 ${a.lsUi}`);
+    if (a.lv !== 2 || a.sel !== '2') res.failures.push(`(a) ?cap=2 で開いても capSize=${a.lv} #capsel="${a.sel}" (期待 2)`);
+    if (a.ls !== null) res.failures.push(`(a) URL の ?cap=2 が保存された (mrdrone.capsize=${a.ls}。?wind= と同じく保存しない)`);
+    if (a.opts.join('|') !== '0:標準|1:大|2:特大' || a.names.join('|') !== '標準|大|特大') res.failures.push(`(a) 字幕の大きさの選択肢が「標準・大・特大」でない: ${a.opts.join(' ')} / CAP_SZ_NAME=${a.names.join(',')}`);
+    if ([a.b3, a.bn, a.bx, a.be, a.bf].some((v) => v !== false) || a.after !== 2) res.failures.push(`(a) capSizeSet が範囲外を受け付けた: ${[a.b3, a.bn, a.bx, a.be, a.bf].join(',')} → capSize=${a.after} (期待 false×5・2 のまま)`);
+    if (a.s0 !== true || a.lv0 !== 0 || a.sel0 !== '0' || a.ls0 !== null) res.failures.push(`(a) capSizeSet('0') (保存なし): 戻り値 ${a.s0} capSize=${a.lv0} #capsel=${a.sel0} 保存=${a.ls0} (期待 true・0・"0"・null)`);
+    if (a.lvUi !== 1 || a.lsUi !== '1') res.failures.push(`(a) 開始画面の #capsel を「大」にしても capSize=${a.lvUi} 保存=${a.lsUi} (期待 1・"1")`);
+
+    // (b) 読み込み直し: 保存 → 復元 / 不正な ?cap= は無視して保存の値 / 正しい ?cap= は保存より優先 (保存は変えない)
+    const b1 = await reopenWith(page, ctx, 'debug');
+    const b2 = await reopenWith(page, ctx, 'debug&cap=9');
+    const b3 = await reopenWith(page, ctx, 'debug&cap=x');
+    const b4 = await reopenWith(page, ctx, 'debug&cap=0');
+    res.notes.push(`(b) 読み込み直し: パラメータ無し → ${b1.lv} (#capsel ${b1.sel}) / ?cap=9 → ${b2.lv} / ?cap=x → ${b3.lv} / ?cap=0 → ${b4.lv} (保存 ${b4.ls})`);
+    if (b1.lv !== 1 || b1.sel !== '1') res.failures.push(`(b) 保存した「大」が読み込み直しで戻らない (capSize=${b1.lv} #capsel=${b1.sel})`);
+    if (b2.lv !== 1 || b3.lv !== 1) res.failures.push(`(b) 不正な ?cap= (9 / x) で保存の値 (1) にならない: ${b2.lv} / ${b3.lv}`);
+    if (b4.lv !== 0 || b4.sel !== '0' || b4.ls !== '1') res.failures.push(`(b) ?cap=0 が保存より優先されない、または保存を書き換えた (capSize=${b4.lv} #capsel=${b4.sel} 保存=${b4.ls})`);
+
+    // (c) 字幕の割り付け: 全ての指示文 + 長い字幕を本物のキャンバスで。どの行も幅 CAP_MAXW 以下・行数の上限以下・背景の中。描いた画素が板の外 (左右の端の列・背景より下) に出ない
+    const c = await page.evaluate((long) => {
+      const d = window.__drone, mc = document.createElement('canvas').getContext('2d'), W = d.CAP_MAXW, txts = d.EX_TXT.concat(long), out = { bad: [], px: [], H: [], lines: [], pix: [], mesh: [] };
+      for (let lv = 0; lv <= 2; lv++) {
+        const P = d.CAP_SZ[lv]; let minPx = 999, maxLines = 0;
+        for (const t of txts) {
+          const L = d.exCapLayout(t, lv);
+          for (const ln of L.lines) { mc.font = 'bold ' + ln.px + 'px sans-serif'; const w = mc.measureText(ln.t).width; if (!(w <= W + 0.5) || !(ln.y >= 0) || !(ln.y + ln.px <= L.h) || !Number.isFinite(ln.px)) out.bad.push(`lv${lv} 「${ln.t}」 ${ln.px}px 幅 ${w.toFixed(0)} y ${ln.y}`); if (ln.px < minPx) minPx = ln.px; }
+          if (L.lines.length > P.n || L.h > L.H || L.H !== 28 + P.n * P.lh) out.bad.push(`lv${lv} 「${t}」 ${L.lines.length} 行 h=${L.h} H=${L.H}`);
+          if (L.lines.map((l) => l.t).join('').replace(/[ 　]/g, '') !== t.replace(/[ 　]/g, '')) out.bad.push(`lv${lv} 「${t}」 の文字が欠けた: ${L.lines.map((l) => l.t).join('|')}`);
+          if (L.lines.length > maxLines) maxLines = L.lines.length;
+        }
+        out.px.push(minPx); out.lines.push(maxLines);
+        d.capSizeSet(lv, false);
+        for (const t of [long[4], d.EX_TXT[1], d.EX_TXT[17]]) {
+          const L = d.exCapDraw(t, t === long[4] ? 1 : 0), cv = d.exCapCv, g = cv.getContext('2d'), im = g.getImageData(0, 0, cv.width, cv.height).data;
+          let outside = 0, text = 0;
+          for (let y = 0; y < cv.height; y++) for (let x = 0; x < cv.width; x++) { const i = (y * cv.width + x) * 4, al = im[i + 3]; if ((x === 0 || x === cv.width - 1 || y >= L.h) && al) outside++; if (al > 200 && im[i] > 200 && im[i + 1] > 150 && x > 30 && x < cv.width - 30 && y > 12 && y < L.h - 12) text++; }
+          out.pix.push({ lv, t: t.slice(0, 10), H: cv.height, h: L.h, n: L.lines.length, outside, text });
+        }
+        out.H.push(d.exCapCv.height); out.mesh.push(+d.exCapMesh.scale.y.toFixed(4));
+      }
+      return out;
+    }, CAP_LONG);
+    Object.assign(res.metrics, { capMinPx0: c.px[0], capMinPx1: c.px[1], capMinPx2: c.px[2], capMaxLines0: c.lines[0], capMaxLines1: c.lines[1], capMaxLines2: c.lines[2], capCanvasH: c.H.join('/') });
+    res.notes.push(`(c) 字幕 (標準/大/特大): キャンバスの高さ ${c.H.join(' / ')} px・板の縦の倍率 ${c.mesh.join(' / ')} / 最小の字 ${c.px.join(' / ')} px / 最大の行数 ${c.lines.join(' / ')} / 描いた例 ${c.pix.map((p) => `lv${p.lv}「${p.t}」${p.n}行 h=${p.h} 外=${p.outside} 字=${p.text}`).join(' ・ ')}`);
+    for (const s of c.bad.slice(0, 6)) res.failures.push(`(c) 字幕の割り付けが板からはみ出す: ${s}`);
+    if (c.bad.length > 6) res.failures.push(`(c) ほか ${c.bad.length - 6} 件`);
+    if (c.H.join('/') !== '176/304/352') res.failures.push(`(c) 字幕のキャンバスの高さが ${c.H.join('/')} (期待 176/304/352)`);
+    for (let i = 0; i < 3; i++) if (Math.abs(c.mesh[i] - c.H[i] / 176) > 1e-3) res.failures.push(`(c) 字幕の板の縦の倍率 ${c.mesh[i]} がキャンバスの高さ ${c.H[i]} と合わない (期待 ${round(c.H[i] / 176, 4)})`);
+    for (const p of c.pix) { if (p.outside) res.failures.push(`(c) lv${p.lv}「${p.t}」: 板の外に ${p.outside} 画素を描いた`); if (!p.text) res.failures.push(`(c) lv${p.lv}「${p.t}」: 文字の画素が見つからない`); }
+    if (!(c.px[1] >= c.px[0] && c.px[2] >= c.px[1])) res.failures.push(`(c) 大きくしたのに最小の字が小さくなった: ${c.px.join(' / ')}`);
+
+    // (d) exPaceOf (純粋): 境界と不正な値
+    const pd = await page.evaluate(() => {
+      const d = window.__drone, P = d.exPaceOf, o = {};
+      for (const [k, t, l] of [['z', 0, 480], ['n', 80.9, 180], ['w0', 143.99, 180], ['w1', 144, 180], ['lim', 180, 180], ['ov', 180.2, 180]]) { const p = P(t, l); o[k] = p ? p.st + ' ' + p.txt : null; }
+      o.bad = [P(NaN, 480), P(10, 0), P(Infinity, 480), P('10', 480), P(10, undefined)].map((v) => v === null);
+      o.warn = d.EX_PACE_WARN; o.before = d.exPace();
+      return o;
+    });
+    res.notes.push(`(d) exPaceOf: 0/480 → ${pd.z} / 80.9/180 → ${pd.n} / 143.99 → ${pd.w0} / 144 → ${pd.w1} / 180 → ${pd.lim} / 180.2 → ${pd.ov} / 不正な値 → ${pd.bad.join(',')}`);
+    const expP = { z: '0 経過 0:00 / 制限 8:00', n: '0 経過 1:20 / 制限 3:00', w0: '0 経過 2:23 / 制限 3:00', w1: '1 残りわずか 2:24 / 制限 3:00', lim: '1 残りわずか 3:00 / 制限 3:00', ov: '2 時間超過 3:01 / 制限 3:00' };
+    for (const k of Object.keys(expP)) if (pd[k] !== expP[k]) res.failures.push(`(d) exPaceOf の ${k}: "${pd[k]}" (期待 "${expP[k]}")`);
+    if (pd.bad.some((v) => !v)) res.failures.push(`(d) exPaceOf が不正な値で null を返さない: ${pd.bad.join(',')}`);
+    if (pd.warn !== 0.8) res.failures.push(`(d) EX_PACE_WARN=${pd.warn} (期待 0.8 = 残り2割)`);
+    if (pd.before !== null) res.failures.push(`(d) 試験の外で exPace() が null でない: ${JSON.stringify(pd.before)}`);
+
+    // (e) 試験場で 1P のお手本を 2 回 (同じ乱数種): 補助表示 (目安を出す) と 本番表示 (出さない)。目安は進み、NaN なし、試験の状態に触れず、結果が同じ
+    await page.evaluate(() => window.__drone.capSizeSet(2, false));   // 特大の字幕で試験を通す (本物の exCapUpdate)
+    await startViaUi(page, 'exam');
+    await waitReady(page, 2).catch((e) => { throw new Error(`試験場に入れない: ${firstLine(e)}`); });
+    await waitFrames(page, 10);
+    await page.evaluate((n) => window.__drone.exSetItem(n), EX_P);
+    const it = await page.evaluate(() => ({ id: window.__drone.EX_ITEMS[window.__drone.ex.item].id, limit: window.__drone.ex.limit, a0: window.__drone.ex.attempt }));
+    if (it.id !== '1P') throw new Error(`科目を 1P にできない (exSetItem(${EX_P}) 後 ${it.id})`);
+    await qaFixedClock(page, 50);
+    const A = await paceDemo(page, 1);
+    const capAfter = await page.evaluate(() => { const d = window.__drone, m = d.exCapMesh; return { H: d.exCapCv.height, sy: m.scale.y, top: m.position.y + 0.45 * d.exCapCv.height / 1024, lv: d.capSize }; });
+    await page.evaluate((a0) => { const d = window.__drone; d.exDemoStop(); d.ex.attempt = a0; }, it.a0);
+    const B = await paceDemo(page, 0);
+    await page.evaluate(() => { const d = window.__drone; d.ex.disp = 1; d.exApplyDisp(); });
+    const ps = A.S.filter((s) => s.p), els = ps.map((s) => s.p.el);
+    let mono = true; for (let i = 1; i < els.length; i++) if (els[i] < els[i - 1] - 1e-9) mono = false;
+    const badTxt = ps.filter((s) => !/^経過 \d+:\d\d \/ 制限 3:00$/.test(s.p.txt) || !Number.isFinite(s.p.r) || s.p.lim !== it.limit || s.p.st !== 0 || Math.abs(s.p.el - s.t) > 1e-9);
+    const notSame = A.S.concat(B.S).filter((s) => !s.same), hudErr = A.S.concat(B.S).filter((s) => s.hud !== 'ok');
+    const nullWhenRun = A.S.filter((s) => s.started && !s.res && !s.p);
+    Object.assign(res.metrics, { paceSamples: ps.length, paceElFirst: els.length ? round(els[0], 1) : null, paceElLast: els.length ? round(els[els.length - 1], 1) : null, paceLimit: it.limit, demoScoreA: A.fin.score, demoScoreB: B.fin.score, demoResA: A.fin.res, demoResB: B.fin.res });
+    res.notes.push(`(e) 1P お手本 (補助表示): 目安の標本 ${ps.length} (経過 ${els.length ? round(els[0], 1) : '-'} → ${els.length ? round(els[els.length - 1], 1) : '-'} s / 制限 ${it.limit} s。例「${ps.length ? ps[ps.length - 1].p.txt : '-'}」) / 結果 res=${A.fin.res} ${A.fin.score} 点 減点 ${A.fin.faults.length} 件 / 終了後の exPace()=${JSON.stringify(A.fin.after)} / 字幕 特大: キャンバス ${capAfter.H} px・縦倍率 ${round(capAfter.sy, 3)}・上端 ${round(capAfter.top, 4)} m`);
+    res.notes.push(`(e) 本番表示 (目安なし・同じ乱数種) の 2 回目: res=${B.fin.res} ${B.fin.score} 点 減点 ${B.fin.faults.length} 件 / 発言 ${A.fin.log.length}・${B.fin.log.length} 件`);
+    if (!A.r.done || A.fin.res !== 3) res.failures.push(`(e) お手本 (補助表示) が最後まで飛ばない、または結果が「お手本」でない (done=${A.r.done} res=${A.fin.res} ${A.r.failWhy})`);
+    if (!B.r.done || B.fin.res !== 3) res.failures.push(`(e) お手本 (本番表示) が最後まで飛ばない、または結果が「お手本」でない (done=${B.r.done} res=${B.fin.res} ${B.r.failWhy})`);
+    for (const [tag, r] of [['補助表示', A.r], ['本番表示', B.r]]) { if (r.w.nan) res.failures.push(`(e) ${tag}: 位置が NaN (${r.w.nan} フレーム)`); if (r.judgeErr) res.failures.push(`(e) ${tag}: 判定の例外 (ex.judgeErr=${r.judgeErr}): ${r.judgeLast}`); }
+    if (ps.length < 5) res.failures.push(`(e) お手本の間に時間の目安がほとんど読めない (標本 ${ps.length}。exPace() が null のまま?)`);
+    else if (!(els[els.length - 1] - els[0] >= 10)) res.failures.push(`(e) 時間の目安の経過が進まない (${round(els[0], 1)} → ${round(els[els.length - 1], 1)} s)`);
+    if (!mono) res.failures.push(`(e) 時間の目安の経過が戻った: ${els.slice(0, 12).map((v) => round(v, 1)).join(', ')}`);
+    if (badTxt.length) res.failures.push(`(e) 時間の目安の値・文面が違う (${badTxt.length} 件。例 ${JSON.stringify(badTxt[0])})`);
+    if (nullWhenRun.length) res.failures.push(`(e) 試験中 (開始後・結果の前) に exPace() が null (${nullWhenRun.length} 件)`);
+    if (notSame.length) res.failures.push(`(e) exPace / exPaceOf / exDrawHud の前後で試験の状態 (点数・減点・発言・結果・経過) が変わった、または exPace と exPaceOf が食い違う (${notSame.length} 件)`);
+    if (hudErr.length) res.failures.push(`(e) 試験場の HUD の描画で例外: ${hudErr[0].hud}`);
+    if (A.fin.after !== null || B.fin.after !== null) res.failures.push(`(e) 結果が出た後も exPace() が null でない`);
+    if (capAfter.lv !== 2 || capAfter.H !== 352 || Math.abs(capAfter.sy - 2) > 1e-3) res.failures.push(`(e) 試験中の字幕 (特大) のキャンバス・板が違う: 大きさ ${capAfter.lv} キャンバス ${capAfter.H} 縦倍率 ${capAfter.sy} (期待 2・352・2)`);
+    if (Math.abs(capAfter.top - (-0.34 + 0.45 * 176 / 1024)) > 1e-4) res.failures.push(`(e) XR 中の字幕の板の上端 ${round(capAfter.top, 4)} m が標準と違う (期待 ${round(-0.34 + 0.45 * 176 / 1024, 4)} m。上端を保って下へ伸ばす)`);
+    if (A.fin.res === 3 && B.fin.res === 3) {
+      if (A.fin.score !== B.fin.score || A.fin.faults.join('|') !== B.fin.faults.join('|')) res.failures.push(`(e) 目安あり (補助表示) と なし (本番表示) で同じ乱数種のお手本の得点・減点が違う: ${A.fin.score} 点 [${A.fin.faults.join(' / ')}] ・ ${B.fin.score} 点 [${B.fin.faults.join(' / ')}] (お手本が決定的でなくなった可能性もある)`);
+      if (A.fin.log.join('|') !== B.fin.log.join('|')) res.notes.push(`⚠ (e) 2 回の発言の記録 (ex.log) が違う (判定はしない): ${A.fin.log.length} 件 / ${B.fin.log.length} 件`);
+    }
+  });
+}
+
 export const SCENARIOS = {
   boot,
   'mode:mr': modeScenario('mr'),
@@ -1780,4 +1944,5 @@ export const SCENARIOS = {
   replay,
   gamepad,
   recio,
+  pace,
 };
