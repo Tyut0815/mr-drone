@@ -194,7 +194,7 @@
               <div id="roomWrap"><label for="room">ルーム名（必須）</label><input id="room" type="text" maxlength="40" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ルーム名" aria-describedby="roomHint" aria-required="true">
                 <p id="roomHint"></p></div>
               <div id="stickWrap"><label for="stickmode">スティックの割り当て（全ワールド共通）</label><select id="stickmode"><option value="2">モード2：左＝上昇下降・旋回 / 右＝前後・左右</option><option value="1">モード1：左＝前後・旋回 / 右＝上昇下降・左右</option></select></div>
-              <div id="windWrap"><label for="windsel">風（VR）</label><select id="windsel"><option value="0">無風</option><option value="1">弱（自然 平均 1.0 m/s・試験場 0.3 m/s・既定）</option><option value="2">中（自然 平均 2.5 m/s・試験場 0.8 m/s）</option></select></div>
+              <div id="windWrap"><label for="windsel">風（VR）</label><select id="windsel"><option value="0">無風</option><option value="1">弱（自然 平均 1.0 m/s・試験場 0.3 m/s・既定）</option><option value="2">中（自然 平均 2.5 m/s・試験場 0.8 m/s）</option><option value="3">強（自然 平均 4.0 m/s・試験場 2.0 m/s）</option></select></div>
               <div id="comfortWrap"><label class="chk" for="comfortsel"><input id="comfortsel" type="checkbox" checked aria-describedby="comfortHint"><span>一人称の快適モード（酔い軽減）</span></label>
                 <p id="comfortHint">一人称（機体目線）の時だけ働きます。操縦を最大速度の約5割・旋回の約5割に抑えてなめらかにし、視界の周りを暗くします。操縦者目線は変わりません。</p></div>
             </div>
@@ -219,7 +219,7 @@
 <script type="module">
 import * as THREE from 'three';
 
-const APP_VERSION = 'v1.6-rc';                                    // 開始画面に表示するビルド識別子
+const APP_VERSION = 'v1.7-rc';                                    // 開始画面に表示するビルド識別子
 const DEBUG = new URLSearchParams(location.search).has('debug');
 const DIAG = DEBUG || new URLSearchParams(location.search).has('diag');   // ?diag (または ?debug): 自己診断 (フレーム間隔・JS時間・描画量・写真の読み込み・環境・エラー → 報告)。無ければ測定もリスナーも一切無い
 const NAT_SWAY_Q = new URLSearchParams(location.search).get('sway') === '1';   // ?sway=1: 自然の樹木の揺れ (頂点シェーダーの差し替え) を有効にする。既定は無効 (C.NAT_TREE_SWAY)
@@ -296,18 +296,18 @@ const C = Object.freeze({
   EXIT_HOLD: 1.0,                          // 両手のグリップを同時に握り続けて終了メニューを開く時間 [s]
   VR_NEAR: 0.05, VR_FAR: 2500,             // VR中のカメラ範囲 [m] (霧で見えなくなる距離より十分遠く / HUD・暗幕より手前)
   NET_MAX_POS_VR: 400,                     // VRワールドで受信する座標の上限 [m]
-  // --- VR自然: 位置安定 (ATTI) と風 (「14b. 自然の位置安定と風」)。風の強さは試験場と同じ3段階 (EX_WIND_DEFAULT・開始画面・?wind=) だが、値は自然用 ---
+  // --- VR自然: 位置安定 (ATTI) と風 (「14b. 自然の位置安定と風」)。風の強さは試験場と同じ4段階 (EX_WIND_DEFAULT・開始画面・?wind=) だが、値は自然用 ---
   NAT_ATTI_TILT: 25 * Math.PI / 180, NAT_ATTI_DRAG: 0.5,   // 位置安定OFF (ATTI) でスティック全開の傾き (最大 25°。惰性込みの巡航は約 12 m/s) / 空気抵抗の係数 (1=位置安定ONと同じ。実機は慣性で流れる。5 m/s から 2 秒後 3.3 m/s)
-  NAT_WIND_MEAN: Object.freeze([0, 1.0, 2.5]), NAT_WIND_GUST: 0.4, NAT_WIND_DIR: 30 * Math.PI / 180, NAT_WIND_TURB: 0.08,   // 風の平均 [m/s] (地上付近。0=無風 / 1=弱 / 2=中) / 突風 ±(平均の 40%) / 向きの振れ (常風向から ±30°) / 乱れ (高周波。風速の ±8%)
+  NAT_WIND_MEAN: Object.freeze([0, 1.0, 2.5, 4.0]), NAT_WIND_GUST: 0.4, NAT_WIND_DIR: 30 * Math.PI / 180, NAT_WIND_TURB: 0.08,   // 風の平均 [m/s] (地上付近。0=無風 / 1=弱 / 2=中 / 3=強 (v1.7。練習用の上の段: 地上の突風の山 約 6 m/s・高さ 60 m 以上は ×2 で山 約 12 m/s。位置安定ONの対気速度の上限 約 11 m/s を高い所の突風の山だけ少し超え、わずかに流される)) /突風 ±(平均の 40%) / 向きの振れ (常風向から ±30°) / 乱れ (高周波。風速の ±8%)
   NAT_BRAKE_KP: 3.5, NAT_BRAKE_V: 0.5, NAT_LAND_FF: 4.0,   // 位置安定 OFF→ON の制動: 速度に比例して減速 (傾き上限まで) → この速さ [m/s] を下回ったらその場の位置ホールドへ / OFFの自動着陸: 流されている先の地面が下がる速さを降下に足す上限 [m/s]
   NAT_WIND_H0: 2, NAT_WIND_H1: 60, NAT_WIND_GRAD: 2.0,   // 高度による増し: 地上 H0 m で ×1.0 → H1 m 以上で ×NAT_WIND_GRAD (なめらか)
-  NAT_TREE_SWAY: false, NAT_SOCK_N: 4, NAT_SOCK_H: 6.0, NAT_SOCK_LEN: 2.4, NAT_SOCK_R: 16.5, NAT_CLOUD_V: Object.freeze([0.25, 1.2, 3.0]), NAT_CLOUD_R: 520, NAT_FOG_HAZE: Object.freeze([0, 0, 0.08]),   // 樹木の揺れ (頂点シェーダーの差し替え。実機 (Quest/Adreno) で未検証の見た目だけの効果なので既定は無効。?sway=1 で有効 = 下の NAT_SWAY) / 吹き流しの本数 (離着陸場の外周。パッド・操縦位置・離陸の柱から離す) / ポールの高さ / 長さ / 世界の中心からの距離 [m] / 雲の流れる速さ [m/s] (風の強さごと) / 雲が回り込む範囲 (±m) / 霧の濃さの増分 (中だけ +8%)
+  NAT_TREE_SWAY: false, NAT_SOCK_N: 4, NAT_SOCK_H: 6.0, NAT_SOCK_LEN: 2.4, NAT_SOCK_R: 16.5, NAT_CLOUD_V: Object.freeze([0.25, 1.2, 3.0, 4.8]), NAT_CLOUD_R: 520, NAT_FOG_HAZE: Object.freeze([0, 0, 0.08, 0.14]),   // (強: 雲は中の 1.6 倍・霞は中より少し濃い +14%)   // 樹木の揺れ (頂点シェーダーの差し替え。実機 (Quest/Adreno) で未検証の見た目だけの効果なので既定は無効。?sway=1 で有効 = 下の NAT_SWAY) / 吹き流しの本数 (離着陸場の外周。パッド・操縦位置・離陸の柱から離す) / ポールの高さ / 長さ / 世界の中心からの距離 [m] / 雲の流れる速さ [m/s] (風の強さごと) / 雲が回り込む範囲 (±m) / 霧の濃さの増分 (中だけ +8%)
   // --- 無人航空機操縦士 実地試験 練習場 (VR第3のワールド)。コースの寸法は EX_COURSES (下の「15. 試験場」) が唯一の出典 ---
   EX_CELL_X: 30, EX_CELL_Z: 25, EX_COLS: 5,   // 1スロット分のセル [m] (X 30 / Z 25。21m×13mの不合格区画の図 + 受験者の立ち位置 + 掲示板が重ならない大きさ) / 1行のセル数
   EX_MARGIN_X: 27, EX_MARGIN_Z: 18, EX_CEIL: 40, EX_EDGE_SOFT: 6, EX_FOG: 0.0016,   // 使用セルの外側の余白 [m] / 高度上限 [m] / 縁の柔らかい壁の幅 [m] / 霧
   EX_MAN_V: 3.5, EX_MAN_VY: 2, EX_MAN_YAW: 1.8, EX_MAX_TILT: 25 * Math.PI / 180,   // 試験場の手動 (位置安定ON): 水平速度 [m/s] / 上下速度 [m/s] / 旋回 [rad/s] / 最大傾き
   EX_YAW_EXPO: 0.8,                        // 試験場の旋回スティックの指数カーブ (大きいほど中立付近が繊細。半分の傾けで約 19°/s = ピルエットの 18°/s を保ちやすい)
-  EX_WIND: Object.freeze([Object.freeze([0, 0]), Object.freeze([0.3, 0.2]), Object.freeze([0.8, 0.6])]), EX_WIND_DEFAULT: 1, EX_WIND_EST_TAU: 0.12,   // 風の強さ 3段階 [平均 m/s, 突風の振れ幅 ±m/s]: 0=無風 / 1=弱 (既定。屋内に近い) / 2=中。?wind=0|1|2・開始画面・フリー練習のA で選ぶ / 位置安定の風推定 (自機の加速度の残差から。因果的) の時定数 [s]
+  EX_WIND: Object.freeze([Object.freeze([0, 0]), Object.freeze([0.3, 0.2]), Object.freeze([0.8, 0.6]), Object.freeze([2.0, 1.0])]), EX_WIND_DEFAULT: 1, EX_WIND_EST_TAU: 0.12,   // 風の強さ 4段階 [平均 m/s, 突風の振れ幅 ±m/s]: 0=無風 / 1=弱 (既定。屋内に近い) / 2=中 / 3=強 (v1.7。屋外の実地試験で吹きうる数 m/s の風に備える練習用の上の段。山 3 m/s は ATTI 20° の釣り合い 約 10 m/s・位置安定ON 25° の 約 8 m/s に十分収まる)。?wind=0|1|2|3・開始画面・フリー練習のA で選ぶ / 位置安定の風推定 (自機の加速度の残差から。因果的) の時定数 [s]
   EX_HOVER_S: 5, EX_H_R: 1.0, EX_V_FAIL: 5, EX_CRASH: 3,   // 細則: ホバリング秒数 / 離着陸地点の円の半径 [m] (直径 2 m) / 危険な速度 [m/s] (概ね5 m/s以上は「不」) / 墜落とみなす接地の速さ [m/s] (アプリ判断)
   EX_DEMO_V: 1.0, EX_DEMO_VX: 0.9, EX_DEMO_VC: 1.0,   // お手本飛行: 巡航速度 / 横移動の速度 / 8の字の円周の速度 [m/s] (半径 2.5 m で向心加速度 0.4 m/s²)
   EX_ORG_Z: -1.5, EX_ATTI_TILT: 20 * Math.PI / 180, EX_FENCE_H: 1.2,   // コンテンツの原点 (Hの中心) のセル中心からのずれ [m] / 位置安定OFF(ATTI)でスティック全開の傾き (最大 20°) / 柵の高さ [m]
@@ -3041,7 +3041,7 @@ function windStop() {
   try { const t = ctx.currentTime; g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(g.gain.value, t); g.gain.linearRampToValueAtTime(0, t + 0.12); } catch (e) { /* ignore */ }
   setTimeout(() => { try { src.stop(); src.disconnect(); f.disconnect(); g.disconnect(); } catch (e) { /* ignore */ } }, 200);
 }
-const NAT_WIND_VOL = [0.014, 0.05, 0.095];                    // 自然の風音の基準音量 (無風 / 弱 / 中)。無風はほぼ無音 (機体の風切り音だけ)
+const NAT_WIND_VOL = [0.014, 0.05, 0.095, 0.13];              // 自然の風音の基準音量 (無風 / 弱 / 中 / 強 (中より少し大きく。上空と突風の掛け算で大きくなりすぎない程度))。無風はほぼ無音 (機体の風切り音だけ)
 function windUpdate(now, speed) {
   if (!wind.src || now - wind.acc < 0.1) return;
   wind.acc = now;
@@ -3308,10 +3308,10 @@ function vrFrame(dt, now) {
  *     スティック = 傾き (P_VR.ATTI_TILT = 25°)・水平の位置/速度ホールドなし・空気抵抗だけで惰性・高度は保持・ヨーは通常。自然に入るたびに ON。
  *     左トリガー (短押し) / キーボード G で切替。OFF の間は AUTO 周遊 (A) と帰還 (右トリガー) は使えない。B の自動離着陸は使える (上下だけ自動。水平は風まかせ)。
  *     OFF→ON は制動 (nat.brake): 惰性の速度を傾き上限で 0 近くまで落としてから、止まった所で位置ホールドへ入る (行き過ぎて戻らない)。OFF の自動着陸は、流される先の地面が下がる分だけ余計に降りる (nat.landFf)。
- *   ・風 (nat.w): 強さは試験場と同じ3段階 (ex.wind = 開始画面 / ?wind= / 左Y)。値は自然用 (C.NAT_WIND_*)。平均 × 高度の増し (地上 ×1 → 60 m 以上 ×2) × 突風 (±40%・周期 5.6〜13 s) × 乱れ (±8%・約1 Hz)。
+ *   ・風 (nat.w): 強さは試験場と同じ4段階 (ex.wind = 開始画面 / ?wind= / 左Y)。値は自然用 (C.NAT_WIND_*)。平均 × 高度の増し (地上 ×1 → 60 m 以上 ×2) × 突風 (±40%・周期 5.6〜13 s) × 乱れ (±8%・約1 Hz)。
  *     向きは常風向 (nat.prev) から ±30° でゆっくり揺らぐ。すべて (種 nat.wp / nat.prev, 時刻 nat.wt, 高度) だけで決まる (乱数・確保なし)。
  *     種: ルーム参加中はルーム名のハッシュ (全員同じ常風向・位相) / ソロはセッションごとの種。風の強さは各パイロットが自分で選ぶ。
- *   ・見た目: 吹き流し (風向・風速で向きと垂れ)・雲の流れ・風音・中のわずかな霞。風そのものの物理は windVelStep (空気抵抗は対気速度に対して)。
+ *   ・見た目: 吹き流し (風向・風速で向きと垂れ)・雲の流れ・風音・中/強のわずかな霞。風そのものの物理は windVelStep (空気抵抗は対気速度に対して)。
  * ===================================================================== */
 const NW_TAU = 6.283185307179586;
 const nat = {
@@ -3382,10 +3382,10 @@ function natSetHold(on) {
   exBeep(on ? 880 : 520, 0.09, 0.12);
 }
 function natToggleAtti() { if (world.vr && !world.ex && fade.phase === 0) natSetHold(!nat.hold); }
-/** 風の強さを 無風→弱→中 の順に切り替える (開始画面の選択・試験場と共通の設定。保存される)。 */
+/** 風の強さを 無風→弱→中→強 の順に切り替える (開始画面の選択・試験場と共通の設定。保存される)。 */
 function natCycleWind() {
   if (!world.vr || world.ex || fade.phase !== 0) return;       // 切替の暗転中の押下は捨てる
-  exSetWind((ex.wind + 1) % 3, true); exBeep(700, 0.08, 0.12);
+  exSetWind((ex.wind + 1) % C.EX_WIND.length, true); exBeep(700, 0.08, 0.12);
   natNote('風: ' + EX_WIND_NAME[ex.wind] + (ex.wind ? '（地上の平均 ' + C.NAT_WIND_MEAN[ex.wind] + ' m/s・上空ほど強い）' : ''));
 }
 /** 自然に入る時: 位置安定は必ず ON、風の状態は 0 から。 */
@@ -3452,7 +3452,7 @@ function natWindRel() {
 function natHudSig() {
   if (!world.vr || world.ex) return 0;
   const a = ((Math.round(natWindRel() / (Math.PI / 12)) % 24) + 24) % 24;
-  return 1 + (nat.hold ? 1 : 0) + 2 * ex.wind + 6 * Math.round(nat.wspd * 10) + 6000 * a + 150000 * (nat.noteT > 0 ? nat.noteId % 1000 + 1 : 0) + (comfortActive() ? 3e11 : 0) + (world.cam === 0 ? 6e11 : 0) + (DEBUG ? (vrPhotoMask() + 16 * ((vrPhoto.failed.sky ? 1 : 0) + (vrPhoto.failed.ground ? 2 : 0) + (vrPhoto.failed.imp ? 4 : 0) + (vrPhoto.failed.cards ? 8 : 0))) * 1e12 : 0);   // 末尾 = 快適モードのタグ・矢印の上の意味 (一人称/操縦者目線)
+  return 1 + (nat.hold ? 1 : 0) + 2 * ex.wind + 8 * Math.round(nat.wspd * 10) + 6000 * a + 150000 * (nat.noteT > 0 ? nat.noteId % 1000 + 1 : 0) + (comfortActive() ? 3e11 : 0) + (world.cam === 0 ? 6e11 : 0) + (DEBUG ? (vrPhotoMask() + 16 * ((vrPhoto.failed.sky ? 1 : 0) + (vrPhoto.failed.ground ? 2 : 0) + (vrPhoto.failed.imp ? 4 : 0) + (vrPhoto.failed.cards ? 8 : 0))) * 1e12 : 0);   // 末尾 = 快適モードのタグ・矢印の上の意味 (一人称/操縦者目線)
 }
 
 /* ---- 見た目: 吹き流し・雲・霧・風音 (毎フレーム。確保なし) ---- */
@@ -3524,7 +3524,7 @@ function natFrameBody(dt, now, spectator) {
     const sw = nat.sway; sw.t.value = now; natWindAt(nat.wt, 12, _nW); sw.a.value.set(_nW.x * 0.06, 0, _nW.z * 0.06);
     if (!sw.checked && ++nat.frameN > 3) natSwayCheck();
   }
-  const hz = C.NAT_FOG_HAZE[ex.wind];                         // 霧: 中でわずかに濃く (密度の uniform を変えるだけ = シェーダーの再コンパイルなし)
+  const hz = C.NAT_FOG_HAZE[ex.wind];                         // 霧: 中/強でわずかに濃く (密度の uniform を変えるだけ = シェーダーの再コンパイルなし)
   if (Math.abs(hz - nat.haze) > 1e-5) { nat.haze += (hz - nat.haze) * (1 - Math.exp(-dt / 4)); vrw.fog.density = C.VR_FOG * (1 + nat.haze); }
 }
 
@@ -4076,10 +4076,10 @@ const ex = {
   tgt: { x: 0, z: 0, r: 0.6, on: false },
 };
 
-/* ---- 風: 強さは3段階 (C.EX_WIND = [平均, 突風の振れ幅] m/s。0=無風 / 1=弱 (既定) / 2=中)。向きはゆっくり揺らぐ。試行の乱数種から位相を決める (同じ種・同じ強さ = 同じ風)。 ---- */
-const EX_WIND_NAME = ['無風', '弱', '中'];
-const exWindLv = (v) => { const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : typeof v === 'number' ? v : NaN; return n === 0 || n === 1 || n === 2 ? n : -1; };
-/** 風の強さを選ぶ (0..2)。保存できる環境では次回も同じ強さ。飛行中に変えてもよい (次のステップから効く)。 */
+/* ---- 風: 強さは4段階 (C.EX_WIND = [平均, 突風の振れ幅] m/s。0=無風 / 1=弱 (既定) / 2=中 / 3=強 (練習用))。向きはゆっくり揺らぐ。試行の乱数種から位相を決める (同じ種・同じ強さ = 同じ風)。 ---- */
+const EX_WIND_NAME = ['無風', '弱', '中', '強'];
+const exWindLv = (v) => { const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : typeof v === 'number' ? v : NaN; return n === 0 || n === 1 || n === 2 || n === 3 ? n : -1; };
+/** 風の強さを選ぶ (0..3)。保存できる環境では次回も同じ強さ。飛行中に変えてもよい (次のステップから効く)。 */
 function exSetWind(n, save) {
   n = exWindLv(n); if (n < 0) return false;
   ex.wind = n; ex.wspd = exWindAt(ex.wt, ex.w);
@@ -4087,7 +4087,7 @@ function exSetWind(n, save) {
   const el = document.getElementById('windsel'); if (el) el.value = String(n);
   return true;
 }
-function exCycleWind() { exSetWind((ex.wind + 1) % 3, true); exBeep(700, 0.08, 0.12); exNotice('風: ' + EX_WIND_NAME[ex.wind] + (ex.wind ? '（平均 ' + C.EX_WIND[ex.wind][0] + ' m/s）' : '')); }
+function exCycleWind() { exSetWind((ex.wind + 1) % C.EX_WIND.length, true); exBeep(700, 0.08, 0.12); exNotice('風: ' + EX_WIND_NAME[ex.wind] + (ex.wind ? '（平均 ' + C.EX_WIND[ex.wind][0] + ' m/s）' : '')); }
 function exWindInit() {
   const r = vrRng(ex.seed * 31 + 7);
   for (let i = 0; i < 4; i++) ex.wp[i] = r() * 6.283185307179586;
@@ -4615,7 +4615,7 @@ function exResetDrone() {                                      // ドローン�
 function exDemoToggle() {
   if (!world.ex || recBusy()) return;
   if (world.mrx && mrx.placing) { exNotice('先にコースを配置してください（右トリガー）'); return; }
-  if (ex.free) { exCycleWind(); return; }                      // フリー練習: A = 風の強さ (無風 → 弱 → 中)。お手本はない
+  if (ex.free) { exCycleWind(); return; }                      // フリー練習: A = 風の強さ (無風 → 弱 → 中 → 強)。お手本はない
   if (sim.mode === MODE_AUTO) { exDemoStop(); return; }
   sim.mode = MODE_AUTO; exResetDrone(); exRestart(); ex.armed = true; ex.armT = sim.t;
   exAnnounce('お手本飛行を始めます'); ex.txId = TX.DEMO;
@@ -6842,7 +6842,7 @@ const RP_STAGES = [
   // 7: パネル (最初の描画もここで)
   (B) => { rpPanelBuild(B.track); rpPanelDraw(0, rpSample(0, rp.s), 0); rpPanelDraw(0, rp.s, 1); },
   (B) => { rpPanelDraw(0, rp.s, 2); rpPanelDraw(0, rp.s, 3); },
-  (B) => { rpPanelDraw(0, rp.s, 4); },
+  (B) => { rpPanelDraw(0, rp.s, 4); rpPanelDraw(0, rp.s, 5); },
   // シェーダーの準備: KHR_parallel_shader_compile があれば裏で (終わるまで次の段へ進まない。最大 3 秒)。無ければこの段で同期して作る (次の段で場面に出す時に重ならない)
   (B) => {
     const hid = [rp.far, rp.num, rp.ghost2].filter((o) => o && !o.visible); for (const o of hid) o.visible = true;   // compile は見えている物だけを見るので、一時的に出す
@@ -6941,6 +6941,28 @@ function rpEye() {
   return o;
 }
 const _rpCA = new THREE.Color(0xd8392b), _rpCB = new THREE.Color(0x7a0d0d);
+/** 記録の論理指令 (S[8]=旋回 lx・S[9]=昇降 ly・S[10]=左右 rx・S[11]=前後 ry) を 物理スティックへ: out = [左x, 左y, 右x, 右y] (右・上が +、-1〜1、NaN は 0)。
+ *  モード2: 左 = (旋回, 昇降) / 右 = (左右, 前後)。モード1: 左 = (旋回, 前後) / 右 = (左右, 昇降)。 */
+function rpStickXY(S, mode, out) {
+  const f = (v) => (v === v ? (v < -1 ? -1 : v > 1 ? 1 : v) : 0), lx = f(S[8]), ly = f(S[9]), rx = f(S[10]), ry = f(S[11]);
+  out[0] = lx; out[1] = mode === 1 ? ry : ly; out[2] = rx; out[3] = mode === 1 ? ly : ry;
+  return out;
+}
+const RP_STK_N = 21, RP_STK_DT = 0.05;                         // スティックの軌跡: 直近 1.0 秒を 0.05 秒ごと (21 点)
+const _rpStkS = new Float32Array(16), _rpStkO = new Float32Array(4), _rpStkL = new Float32Array(RP_STK_N * 2), _rpStkR = new Float32Array(RP_STK_N * 2);   // 再利用 (毎回の割り当てなし)
+/** スティック 1 本のゲージ: 角丸の枠・十字・軌跡 (古いほど薄い)・今の位置の点。 */
+function rpStickGauge(x, bx, by, sz, tr, n, cx0, cy0) {
+  const r = sz / 2 - 6, cx = bx + sz / 2, cy = by + sz / 2;
+  x.fillStyle = 'rgba(255,255,255,0.06)'; exRR(x, bx, by, sz, sz, 14); x.fill(); x.strokeStyle = 'rgba(159,179,200,0.9)'; x.lineWidth = 2; x.stroke();
+  x.strokeStyle = 'rgba(159,179,200,0.35)'; x.lineWidth = 1; x.beginPath(); x.moveTo(bx + 6, cy); x.lineTo(bx + sz - 6, cy); x.moveTo(cx, by + 6); x.lineTo(cx, by + sz - 6); x.stroke();
+  x.lineWidth = 3; x.lineCap = 'round';
+  for (let i = 1; i < n; i++) {
+    x.strokeStyle = 'rgba(85,240,255,' + (0.12 + 0.6 * i / n).toFixed(2) + ')';
+    x.beginPath(); x.moveTo(cx + tr[2 * i - 2] * r, cy - tr[2 * i - 1] * r); x.lineTo(cx + tr[2 * i] * r, cy - tr[2 * i + 1] * r); x.stroke();
+  }
+  x.lineCap = 'butt';
+  x.fillStyle = '#ffee66'; x.beginPath(); x.arc(cx + cx0 * r, cy - cy0 * r, 7, 0, Math.PI * 2); x.fill();
+}
 
 /* ---- パネル (頭に固定) ---- */
 function rpPanelBuild(track) {
@@ -6975,8 +6997,8 @@ function rpPanelDraw(t, S, part) {
       if (st.nose === EX_NOSE.FWD) want = 0; else if (st.k === 'goto' && !st.settle) { const dx = st.tx - S[1], dz = st.tz - S[3]; if (Math.hypot(dx, dz) > 0.5) want = Math.atan2(-dx, -dz); } else if (st.k === 'circ') { const b = Math.atan2(S[1] - st.cx, -(S[3] - st.cz)); want = Math.atan2(-(st.dir * Math.cos(b)), -(st.dir * Math.sin(b))); }
       if (want === want) hd = Math.round(Math.abs(angleDiff(S[4], want)) * 57.29578) + '°';
     }
-    x.fillStyle = '#e8eef5'; rbFit(x, '高度 ' + alt.toFixed(1) + ' m' + (tgt !== null ? '（目標 ' + tgt + ' m）' : '') + '　機首のずれ ' + hd + '　速度 ' + S[7].toFixed(1) + ' m/s', 22, 122, 980, 32, 22, false);
-    x.fillStyle = '#9fb3c8'; rbFit(x, '本番換算の値（コースの寸法）　白い幽霊 = お手本 ' + (rp.ghostOn ? '表示中' : '非表示'), 22, 158, 980, 26, 22, false);
+    x.fillStyle = '#e8eef5'; rbFit(x, '高度 ' + alt.toFixed(1) + ' m' + (tgt !== null ? '（目標 ' + tgt + ' m）' : '') + '　機首のずれ ' + hd + '　速度 ' + S[7].toFixed(1) + ' m/s', 22, 122, 760, 32, 20, false);   // (右端 x≈780 まで: 右にスティックのゲージ)
+    x.fillStyle = '#9fb3c8'; rbFit(x, '本番換算の値（コースの寸法）　白い幽霊 = お手本 ' + (rp.ghostOn ? '表示中' : '非表示'), 22, 158, 760, 26, 20, false);
   }
   if (P(3)) {
     // 今の減点と、その減点を説明した助言
@@ -6984,12 +7006,25 @@ function rpPanelDraw(t, S, part) {
     rp.pickF = cur;
     if (cur >= 0) {
       const f = F[cur];
-      x.fillStyle = f.f ? '#ff8a7a' : f.p >= 5 ? '#ffb14a' : '#ffe9a8'; rbFit(x, '減点 ' + (cur + 1) + '　' + (f.f ? '不' : '−' + f.p) + '　' + f.n + (f.w ? '（' + f.w + '）' : ''), 22, 192, 980, 30, 22, true);
+      x.fillStyle = f.f ? '#ff8a7a' : f.p >= 5 ? '#ffb14a' : '#ffe9a8'; rbFit(x, '減点 ' + (cur + 1) + '　' + (f.f ? '不' : '−' + f.p) + '　' + f.n + (f.w ? '（' + f.w + '）' : ''), 22, 192, 760, 30, 20, true);
       let tip = ''; const ad = D.adv || []; for (let i = 0; i < ad.length; i++) if (ad[i].fi && ad[i].fi.indexOf(cur) >= 0) { tip = ad[i].tip || ad[i].obs; break; }
-      if (tip) { x.fillStyle = '#c9f2d6'; x.font = '24px sans-serif'; rbWrap(x, '助言（自動分析・非公式）　' + tip, 22, 230, 980, 30, 2); }
-    } else { x.fillStyle = '#9fb3c8'; rbFit(x, F.length ? '減点: ' + F.length + ' 件（A=次の減点）' : '減点はありません', 22, 192, 980, 28, 22, false); }
+      if (tip) { x.fillStyle = '#c9f2d6'; x.font = '24px sans-serif'; rbWrap(x, '助言（自動分析・非公式）　' + tip, 22, 230, 760, 30, 2); }
+    } else { x.fillStyle = '#9fb3c8'; rbFit(x, F.length ? '減点: ' + F.length + ' 件（A=次の減点）' : '減点はありません', 22, 192, 760, 28, 20, false); }
   }
   if (P(4)) { x.fillStyle = '#8fa3b8'; rbFit(x, '右トリガー=再生/停止　右スティック 左右=送り 上下=速さ　A/Y=次/前　左トリガー=お手本　B=終了', 22, 304, 980, 24, 22, false); }
+  if (P(5)) {
+    // 手元のスティック操作の再現: 記録の指令を 今のスティックの割り当て (モード1/2) で左右のスティックへ。軌跡 = 直近 1.0 秒
+    const o = _rpStkO, L = _rpStkL, R = _rpStkR; let n = 0;
+    for (let k = 0; k < RP_STK_N; k++) {
+      const tt = t - (RP_STK_N - 1 - k) * RP_STK_DT; if (tt < 0) continue;
+      rpStickXY(rpSample(tt, _rpStkS), stickMode, o); L[2 * n] = o[0]; L[2 * n + 1] = o[1]; R[2 * n] = o[2]; R[2 * n + 1] = o[3]; n++;
+    }
+    rpStickXY(S, stickMode, o);
+    x.textAlign = 'center'; x.fillStyle = '#9fb3c8'; rbFit(x, 'スティック（モード' + stickMode + '）', 903, 118, 210, 20, 16, false);
+    rpStickGauge(x, 800, 146, 96, L, n, o[0], o[1]); rpStickGauge(x, 910, 146, 96, R, n, o[2], o[3]);
+    x.fillStyle = '#c8d4e0'; rbFit(x, '左', 848, 248, 90, 20, 16, false); rbFit(x, '右', 958, 248, 90, 20, 16, false);
+    x.textAlign = 'left';
+  }
   rp.ptex.needsUpdate = true;
 }
 
@@ -7742,7 +7777,7 @@ function readXRInputs(session, xrFrame, ref) {
       if (world.mrx && mrx.placing) { exY.ok = false; exY.t0 = 0; exY.fired = false; if (edge('Y', yp)) mrxCycleScale(1); }   // MR試験の配置中: Y = 縮尺 (配置後は科目)
       else if (!recYBtn(yp)) exYBtn(yp);                                            // 試験場: 左Y = 科目の切替 (着陸して停止中のみ) / フリー練習では 1 秒長押し = 位置安定 ON/OFF。他のワールドでは何もしない
       if (world.ex) prevBtn.Y = yp;                               // (MRへ戻った時に、押したままのYが位置合わせの開始にならないよう状態だけ追う)
-      else if (world.vr) { if (edge('Y', yp)) natCycleWind(); }   // 自然: 左Y = 風の強さ (無風→弱→中)。ルーム参加中でも VR は位置合わせ不要なので競合しない
+      else if (world.vr) { if (edge('Y', yp)) natCycleWind(); }   // 自然: 左Y = 風の強さ (無風→弱→中→強)。ルーム参加中でも VR は位置合わせ不要なので競合しない
       else if (net.on && net.role === 'pilot') netLeftY(yp);      // 左Y = 位置合わせの開始/中止・長押しで手動解除 (ルーム参加時のMRのみ。VRは位置合わせ不要)
       else prevBtn.Y = yp;                                        // MR (ソロ): 何もしない。状態だけ追う (押したまま自然へ入った時に、その押下で風の強さが変わらないように)
     } else if (s.handedness === 'right') {
@@ -7775,6 +7810,11 @@ window.addEventListener('keydown', (e) => {
     if (!e.repeat) { if (e.code === 'Enter') xitEnd(); else if (e.code === 'Escape') xitClose(); }
     e.preventDefault(); return;
   }
+  deskKeyDown(e.code, e.repeat, e);
+});
+/** デスクトップの操作の振り分け (キーボードの keydown とゲームパッドのボタンで共通)。ev が無い時 (ゲームパッド) はキーイベント相当の小さなオブジェクトで代用 */
+function deskKeyDown(code, repeat, ev) {
+  const e = ev || { code, repeat: !!repeat, preventDefault() {} };
   if (e.code === 'Backspace') { e.preventDefault(); if (!e.repeat) xitOpen(); return; }   // 終了メニューを開く (他のどのワールドでも使っていないキー。Q は試験場の再生で使用)
   if (e.code.startsWith('Arrow')) e.preventDefault();
   if (e.repeat) { if (rb.open && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) recKey(e); return; }   // 記録ボード: 上下キーの押しっぱなしで選択を送る
@@ -7786,7 +7826,7 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'KeyV') { if (!world.vr) toggleMonitor(); }
   else if (e.code === 'KeyN') vrRequestWorld(WORLD_NEXT[world.id]);   // デスクトップ: MRプレビュー → MR試験 → 自然 → 試験場 → MR
   else if (e.code === 'KeyC') vrRequestCam();               // VR中: 操縦者目線 ⇄ 機体目線 (FPV)
-  else if (e.code === 'KeyY') { if (world.mrx && mrx.placing) mrxCycleScale(1); else if (world.ex) exCycleItem(); else natCycleWind(); }   // MR試験の配置中は 縮尺      // 試験場: 科目の切替 (着陸して停止中のみ) / 自然: 風の強さ (無風→弱→中)
+  else if (e.code === 'KeyY') { if (world.mrx && mrx.placing) mrxCycleScale(1); else if (world.ex) exCycleItem(); else natCycleWind(); }   // MR試験の配置中は 縮尺      // 試験場: 科目の切替 (着陸して停止中のみ) / 自然: 風の強さ (無風→弱→中→強)
   else if (e.code === 'KeyG') { if (world.ex) exToggleDisp(); else natToggleAtti(); }     // 試験場: 本番 ⇄ 補助表示 / 自然: 位置安定 ON/OFF
   else if (e.code === 'KeyU') { if (world.ex) exRestartHold(); }    // 試験場: やり直し
   else if (e.code === 'KeyK') { if (world.ex) exToggleHold(); }     // 試験場 (フリー練習): 位置安定 ON/OFF
@@ -7795,7 +7835,7 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'BracketRight') mrxCycleScale(1);
   else if (e.code === 'Comma') mrxCycleSubject(-1);
   else if (e.code === 'Period') mrxCycleSubject(1);
-});
+}
 window.addEventListener('keyup', (e) => keys.delete(e.code));
 function readKeyboard() {
   if (xit.open) { input.lx = input.ly = input.rx = input.ry = 0; input.recall = false; input.hasController = true; mrxRT(false); mrx.enterPulse = false; return; }   // 終了メニュー中: 操縦は中立
@@ -7804,6 +7844,71 @@ function readKeyboard() {
   input.rx = k('KeyD') - k('KeyA'); input.ry = k('KeyW') - k('KeyS');
   input.recall = keys.has('KeyR'); input.hasController = true;
   mrxRT(!recBusy() && (keys.has('Enter') || mrx.enterPulse)); mrx.enterPulse = false;   // MR試験: Enter = 配置 / 長押しで配置し直し (1フレームより短い打鍵も1回の押下として数える)
+}
+
+/* ---- ゲームパッド / USB送信機 (Gamepad API。デスクトップ = XR非提示中のみ。キーボードと併用でき、軸ごとに大きい方を使う) ----
+ *  標準配置 (mapping 'standard' = Xbox / PS など): スティック + ボタン。それ以外 (USB送信機など HID ジョイスティック): 軸だけ (スイッチの並びが機種ごとに違うため)
+ *  軸の並べ替え・反転: ?padaxes=左X,左Y,右X,右Y (各 0〜99、先頭の - で反転。例 ?padaxes=3,-2,0,-1)。不正なら既定 0,1,2,3。?pad=0 で無効 */
+const PAD_AXES_DEF = [{ i: 0, s: 1 }, { i: 1, s: 1 }, { i: 2, s: 1 }, { i: 3, s: 1 }];
+function padParseAxes(str) {                                 // '3,-2,0,-1' → [{i:3,s:1},{i:2,s:-1},…]。4つでない・数でない → null
+  if (typeof str !== 'string' || !str) return null;
+  const p = str.split(','); if (p.length !== 4) return null;
+  const r = []; for (const t of p) { const m = /^\s*(-?)(\d{1,2})\s*$/.exec(t); if (!m) return null; r.push({ i: +m[2], s: m[1] ? -1 : 1 }); }
+  return r;
+}
+const PAD_Q = (() => { try { const q = new URLSearchParams(location.search); return { off: q.get('pad') === '0', axes: padParseAxes(q.get('padaxes')) || PAD_AXES_DEF }; } catch (e) { return { off: false, axes: PAD_AXES_DEF }; } })();
+const pad = { idx: -1, id: '', std: false, prev: [], map: PAD_Q.axes, on: !PAD_Q.off, held: [] };   // held: ボタンの押下中として keys に入れたコード (離した時に外す)
+const PAD_BTN = [[0, 'KeyM'], [1, 'KeyT'], [2, 'KeyH'], [3, 'KeyY'], [4, 'KeyU'], [5, 'KeyC'], [6, 'KeyG'], [9, 'KeyN']];   // 標準配置: A/×=自動⇄手動 B/○=離着陸 X/□=HUD Y/△=科目・風 LB=やり直し RB=視点 LT=表示切替 Start=ワールド切替 (RT=呼び戻しは軸と同様に毎フレーム)
+/** 軸 → [左X, 左Y, 右X, 右Y] (-1..1、Y は上 = +1)。純粋関数: 範囲外の番号・NaN は 0 */
+function padAxes(gp, sp) {
+  const ax = (gp && gp.axes) || [], m = sp || PAD_AXES_DEF, o = [0, 0, 0, 0];
+  for (let j = 0; j < 4; j++) { const d = m[j], v = d ? Number(ax[d.i]) : NaN; let r = Number.isFinite(v) ? v * d.s : 0; if (j & 1) r = -r; o[j] = (r < -1 ? -1 : r > 1 ? 1 : r) || 0; }
+  return o;
+}
+function padPick() {                                         // 接続中の最初のゲームパッド (XRコントローラー = 'xr-standard' は除く)。無ければ null
+  let a; try { a = navigator.getGamepads ? navigator.getGamepads() : null; } catch (e) { a = null; }
+  if (!a) return null;
+  const ok = (g) => !!g && g.connected !== false && g.mapping !== 'xr-standard';
+  if (pad.idx >= 0 && ok(a[pad.idx])) return a[pad.idx];
+  for (let i = 0; i < a.length; i++) if (ok(a[i])) { if (pad.idx !== i) padRelease(a[i]); pad.idx = i; pad.id = a[i].id || ''; pad.std = a[i].mapping === 'standard'; return a[i]; }
+  return null;
+}
+function padRelease(gp) {                                    // keys に入れたコードを外し、ボタンの前回状態を今の状態にそろえる (押したまま操作可能に戻っても新規押下にしない)
+  for (const c of pad.held) keys.delete(c); pad.held.length = 0;
+  const b = gp && gp.buttons; pad.prev.length = 0; if (b) for (let i = 0; i < b.length; i++) pad.prev[i] = !!(b[i] && b[i].pressed);
+}
+function readGamepad() {
+  if (!pad.on) return;
+  const gp = padPick();
+  if (!gp) { if (pad.held.length) padRelease(null); rec.rs.x = 0; return; }   // (外れた時に右スティックのシークが残らないように。デスクトップで rec.rs.x を書くのはここだけ)
+  if (renderer.xr.isPresenting || !startEl.classList.contains('hidden') || xit.open || spec.on) { padRelease(gp); rec.rs.x = 0; return; }   // キーボードの keydown と同じ条件で受け付けない
+  const a = padAxes(gp, pad.map), mx = (k, g) => (Math.abs(g) > Math.abs(k) ? g : k);
+  const lx = world.ex ? shapeYaw(a[0]) : shape(a[0]), ly = shape(a[1]), rx = shape(a[2]), ry = shape(a[3]);   // XRコントローラーと同じカーブ
+  input.lx = mx(input.lx, lx); input.rx = mx(input.rx, rx);
+  if (stickMode === 1) { input.ry = mx(input.ry, ly); input.ly = mx(input.ly, ry); } else { input.ly = mx(input.ly, ly); input.ry = mx(input.ry, ry); }   // モード1: 左上下=前後 右上下=昇降 / モード2: 左上下=昇降 右上下=前後
+  if (world.ex) recRStick(a[2], a[3]);                       // 再生 / 記録ボード: 右スティック (XRと同じ)
+  if (!pad.std) return;                                      // 送信機など: 軸だけ
+  const b = gp.buttons || [];
+  if (b[7] && b[7].value > 0.5) input.recall = true;         // RT = 呼び戻し (キーボードの R と OR)
+  for (const [i, c] of PAD_BTN) {
+    const p = !!(b[i] && b[i].pressed), was = !!pad.prev[i]; pad.prev[i] = p;
+    if (p && !was) { const had = keys.has(c); deskKeyDown(c, false); if (!had && keys.has(c)) pad.held.push(c); }   // キーボードで押しているコードは外さない
+    else if (!p && was) { const k = pad.held.indexOf(c); if (k >= 0) { pad.held.splice(k, 1); keys.delete(c); } }
+  }
+}
+function padNotice(t) {                                      // 開始画面 = #msg / 試験場・自然 = 画面の通知 (XR中はコンソールだけ)。表示先が無くても投げない
+  try { console.info('[pad] ' + t); if (renderer.xr.isPresenting) return; if (!startEl.classList.contains('hidden')) { if (!msgEl.textContent.trim()) msgEl.textContent = t; } else if (world.ex) exNotice(t); else if (world.vr) natNote(t); } catch (e) { /* 表示できなくても操縦は続く */ }
+}
+if (pad.on) {
+  window.addEventListener('gamepadconnected', (e) => {
+    const g = e && e.gamepad; if (!g || g.mapping === 'xr-standard') return;
+    if (pad.idx < 0 || pad.idx === g.index) { pad.idx = g.index; pad.id = g.id || ''; pad.std = g.mapping === 'standard'; padRelease(g); }
+    padNotice('ゲームパッドを認識しました: ' + String(g.id || '').slice(0, 24) + '（' + (g.mapping === 'standard' ? '標準配置' : '送信機など・軸のみ') + '）');
+  });
+  window.addEventListener('gamepaddisconnected', (e) => {
+    const g = e && e.gamepad; if (!g || g.index !== pad.idx) return;
+    padRelease(null); pad.idx = -1; pad.id = ''; pad.std = false; padNotice('ゲームパッドが外れました');
+  });
 }
 
 // デスクトップ用の簡易マウスオービット
@@ -8206,7 +8311,7 @@ function frameBody(time, xrFrame) {
       if (ref && world.mrx) { try { mrxXrFrame(xrFrame, ref); } catch (e) { /* アンカーが使えなくても飛行は続く */ } }
     }
   } else {
-    readKeyboard(); if (!world.vr || world.mrx) updateOrbit();            // デスクトップVRのカメラは vrUpdateRig が決める (一人称/三人称)
+    readKeyboard(); readGamepad(); if (!world.vr || world.mrx) updateOrbit();           // デスクトップVRのカメラは vrUpdateRig が決める (一人称/三人称)
     head.pos.set(0, 1.6, 0); head.quat.identity(); head.fwd.set(0, 0, -1); head.fwdH.set(0, 0, -1); head.valid = true;
   }
   if (!placed && head.valid) placeDroneInitial();
@@ -9684,7 +9789,7 @@ if (DEBUG) {
     mrx, mrxw, cf, cm, exMap, cfToWorld, xrFeat, worldLabel, exLayout, setFallbackRoom, exLwMinGet: () => exLwMin, mrxMoveFrame, mrxAfterItem, mrxSetScale, mrxEnter, mrxLeave, mrxSetFrame, mrxFitEval, mrxFitUpdate, mrxConfirm, mrxReplace, mrxCycleScale, mrxCycleSubject, mrxRT, mrxXrFrame, mrxOnReset, P_MRX, WORLD_NEXT, mrxSync, mrxUpdate, collideMRX, MRX_SNAME, MRX_MAXALT, mrxPlaceHome, exCanSwitch, mrxPlacingUpdate, mrxFrame, mrxAltText, mrxFlick, mrxShow, mrxApplyDisp, mrxDrawHudPlacing,
     // --- 記録・助言・再生・記録ボード (v1.0) ---
     rec, prof, store, rp, rb, recInit, recFlush, recFrame, recAbort, recStep, recMetrics, recAdvise, recStats, recSuggest, recPack, recUnpack, recNameClean, recSetProfile, recQueue, recSummary, recFinalize, exBestKey, exBestAll, storeLoad, storeRows, storeAdd, storeOpen, storeGetTrack, storeWipe, storeFallback, recRetain, REC_EV,
-    rpStart, rpExit, rpToggle, rpSeek, rpSpeed, rpJump, rpToggleGhost, rpSample, rpIdealAt, rpCanEnter, rpPickLatest, rpFromAttempt, rpFromTrack, rpFrame, rbOpen, rbClose, rbToggle, rbSetPage, rbMove, rbClick, rbDraw, rbCycleSubj, rbReplaySel, rbStat, rbHist, recX, recRT, recRStick, recLTrig, recYBtn, recA, recB, recKey, recBusy, RP_SPEEDS, ADV: { OVERSHOOT: ADV_OVERSHOOT, ALT_BIAS: ADV_ALT_BIAS, HDG_MEAN: ADV_HDG_MEAN, F8_R: ADV_F8_R, PIR_CV: ADV_PIR_CV, EMG_REACT: ADV_EMG_REACT, LAND_V: ADV_LAND_V, ATTI_REV: ADV_ATTI_REV, TIME_SLOW: ADV_TIME_SLOW },
+    rpStart, rpExit, rpToggle, rpSeek, rpSpeed, rpJump, rpToggleGhost, rpSample, rpIdealAt, rpCanEnter, rpPickLatest, rpFromAttempt, rpFromTrack, rpFrame, rbOpen, rbClose, rbToggle, rbSetPage, rbMove, rbClick, rbDraw, rbCycleSubj, rbReplaySel, rbStat, rbHist, recX, recRT, recRStick, recLTrig, recYBtn, recA, recB, recKey, recBusy, RP_SPEEDS, pad, padAxes, padParseAxes, padPick, readGamepad, deskKeyDown, keys, PAD_AXES_DEF, PAD_BTN, ADV: { OVERSHOOT: ADV_OVERSHOOT, ALT_BIAS: ADV_ALT_BIAS, HDG_MEAN: ADV_HDG_MEAN, F8_R: ADV_F8_R, PIR_CV: ADV_PIR_CV, EMG_REACT: ADV_EMG_REACT, LAND_V: ADV_LAND_V, ATTI_REV: ADV_ATTI_REV, TIME_SLOW: ADV_TIME_SLOW },
     // --- マルチプレイ ---
     net, align, cal, sharedSp, sFL, lFS, spec, dbg, LITE, PALETTE, raud, netJoin, netLeave, netOnLocalReset, netRescan, netTickBody, specLayout, calToggle, calSolve, calRecord, createDrone, setDroneColor, hashRoom, sampleRemote, isAlignedWith, startSpectator, specFit, getPs, netOnData,
     /** 通信状態のスナップショット (JSON化できる形) */
@@ -9732,13 +9837,15 @@ const UI_SWITCH = ['右スティック長押し（0.5秒）', 'ワールド切�
 const UI_EXIT = ['両手のグリップ長押し（1秒）', '終了メニュー（右トリガー = 終了してメニューへ / B = 続ける）'];
 const UI_HAND = 'コントローラーなし（ハンドトラッキング）の場合は自動モードで飛行します。ピンチで離着陸。';
 const UI_WARN_VR = 'VRでは周囲が見えません。その場から動かずに操作してください';
+const UI_EXAM_NOTE = '採点・合否はアプリ独自の参考です。国交省の実地試験実施細則に沿って作っていますが、本番の合否を保証するものではありません。';   // 練習用の目安であることを開始前に伝える (類似アプリと同じ注記)
 const UI_NET_NEED = ['同じ Wi-Fi（同じネットワーク）につないだ端末どうしで飛ばします。', '全員が同じルーム名を入力してください（大文字小文字・空白も同じに）。'];
-const UI_KB_EXAM = [['T', '始動 → ↑ で離陸'], ['Y', '科目の切替'], ['M', 'お手本'], ['G', '本番 / 補助表示'], ['U', 'やり直し'], ['K', '位置安定 ON/OFF（フリー練習）'], ['B', '記録ボード'], ['P', '直前の飛行を再生（Space=再生/停止 ←→=送り ↑↓=速さ E/Q=次/前の出来事 O=お手本 Esc=終了）'], ['Backspace', '終了メニュー（Enter = 終了してメニューへ / Esc = 続ける）']];
-const UI_KB_MR = [['WASD', '前後左右'], ['矢印キー', '上下・旋回'], ['T', '離着陸'], ['M', '自動 ⇄ 手動'], ['R', '呼び戻し'], ['H', 'HUD表示'], ['V', 'ドローン視点'], ['N', 'ワールド切替'], ['Backspace', '終了メニュー（Enter = 終了してメニューへ / Esc = 続ける）'], ['ドラッグ', '視点']];
+const UI_KB_PAD = ['ゲームパッド／USB送信機', '左右スティック = 操縦（スティックの割り当てに従う）、RT = 呼び戻し（R）。ボタンは同じキーと同じ働き: A = M、B = T、X = H、Y = Y、LB = U、RB = C、LT = G、Start = N。送信機などはスティック（軸）だけ。軸の並べ替え・反転は URL に ?padaxes=0,1,2,3（- で反転）。送信機のスロットルはばねで中央に戻らないので、ホバーは中央で保持'];   // PC (XR非提示中) のみ。readGamepad
+const UI_KB_EXAM = [['T', '始動 → ↑ で離陸'], ['Y', '科目の切替'], ['M', 'お手本'], ['G', '本番 / 補助表示'], ['U', 'やり直し'], ['K', '位置安定 ON/OFF（フリー練習）'], ['B', '記録ボード'], ['P', '直前の飛行を再生（Space=再生/停止 ←→=送り ↑↓=速さ E/Q=次/前の出来事 O=お手本 Esc=終了）'], ['Backspace', '終了メニュー（Enter = 終了してメニューへ / Esc = 続ける）'], UI_KB_PAD];
+const UI_KB_MR = [['WASD', '前後左右'], ['矢印キー', '上下・旋回'], ['T', '離着陸'], ['M', '自動 ⇄ 手動'], ['R', '呼び戻し'], ['H', 'HUD表示'], ['V', 'ドローン視点'], ['N', 'ワールド切替'], ['Backspace', '終了メニュー（Enter = 終了してメニューへ / Esc = 続ける）'], ['ドラッグ', '視点'], UI_KB_PAD];
 const UI_KB_VIEW = [['ドラッグ', '回転'], ['ホイール', 'ズーム'], ['右ドラッグ / Shift+ドラッグ', '移動'], ['F', '全体表示'], ['T', '真上'], ['N', 'MR部屋 → VR自然 → 試験場の表示切替'], ['1〜9, 0 / 名簿の行', '追尾'], ['Esc', '追尾解除']];
 const UI_MR_ROWS = [['A', '自動 ⇄ 手動の切替'], ['B', '離陸 / 着陸'], ['右トリガー長押し', '手元へ呼び戻し'], ['X', 'HUD表示の切替'], ['左トリガー', 'ドローン視点のモニター'], UI_SWITCH, UI_EXIT];
 const UI_CREDIT = '空・地面・樹皮・岩の写真素材: Poly Haven（CC0）';
-const UI_NAT_ROWS = [['B', '離陸 / 着陸'], ['A', '自動 ⇄ 手動の切替（位置安定OFF中は手動のみ）'], ['左トリガー', '位置安定 ON/OFF（既定ON。OFFだと止まらず風に流されます）'], ['左Y', '風の強さ（無風 → 弱 → 中）'], ['左スティック押込み', '視点切替（操縦者目線 ⇄ 一人称。一人称は快適モードで速さ・旋回を抑えます）'], ['右トリガー長押し', '手元へ呼び戻し'], ['X', 'HUD表示の切替'], UI_SWITCH, UI_EXIT];
+const UI_NAT_ROWS = [['B', '離陸 / 着陸'], ['A', '自動 ⇄ 手動の切替（位置安定OFF中は手動のみ）'], ['左トリガー', '位置安定 ON/OFF（既定ON。OFFだと止まらず風に流されます）'], ['左Y', '風の強さ（無風 → 弱 → 中 → 強）'], ['左スティック押込み', '視点切替（操縦者目線 ⇄ 一人称。一人称は快適モードで速さ・旋回を抑えます）'], ['右トリガー長押し', '手元へ呼び戻し'], ['X', 'HUD表示の切替'], UI_SWITCH, UI_EXIT];
 const UI_EXAM_ROWS = [['B', 'モーター始動 / 停止（スロットルで離陸・降下し、接地すれば着陸）'], ['左Y', '科目の切替'], ['A', 'お手本飛行'], ['左トリガー', '本番 / 補助表示（長押しでやり直し）'], ['右トリガー（短押し）', '直前の飛行を再生（着陸してモーターを止めている時）'], ['左X 1秒長押し', '記録ボード（着陸してモーターを止めている時）'], UI_SWITCH, UI_EXIT];
 const UI_MRX_ROWS = [['右トリガー', '配置: 今の立ち位置と向きでコースを置く'], ['左Y', '配置中は縮尺 / 配置後は科目'], ['左スティック左右', '配置中: 科目の切替'], ['右スティック', '配置中: 位置の微調整（右グリップを押しながら左右 = 向き）'], ['右トリガー1秒長押し', '配置し直し（モーター停止中）'], ['B', 'モーター始動 / 停止'], ['A', 'お手本飛行'], ['左トリガー', '本番 / 補助表示（長押しでやり直し）'], UI_SWITCH, UI_EXIT];
 const UI_MULTI_ROWS = UI_MR_ROWS.slice(0, 5).concat([['左Y', '位置合わせの開始 / 中止（1.5秒長押しで解除）'], ['右トリガー', '位置合わせ中: 点を記録'], UI_SWITCH, UI_EXIT]);
@@ -9754,15 +9861,15 @@ const UI_MODES = {
     credit: UI_CREDIT,
     desc: ['写真素材を使った、草原と湖と森が広がる景色の中を、VRで自由に飛行します。', '離着陸場に立って機体を目で追う「操縦者目線」と、機体からの「一人称」を切り替えられます。', '風の強さと位置安定（ON/OFF）で、飛ばし心地を変えられます。一人称は「快適モード」（既定ON）で、速さと旋回を抑え、視界の周りを暗くして酔いにくくします。'],
     need: [UI_WARN_VR, '広めの場所で、周囲の安全を確認してから開始してください。', '酔いやすい人は、操縦者目線（既定）で飛ばしてください。一人称では快適モードをONのままにしてください。', UI_HAND],
-    ctl: (sm) => uiStickRows(sm).concat(UI_NAT_ROWS), kb: UI_KB_MR.concat([['G', '位置安定 ON/OFF'], ['Y', '風の強さ（無風 → 弱 → 中）'], ['C', '視点（操縦者目線 ⇄ 一人称。一人称は快適モードで速さ・旋回を抑えます）']]), more: [] },
+    ctl: (sm) => uiStickRows(sm).concat(UI_NAT_ROWS), kb: UI_KB_MR.concat([['G', '位置安定 ON/OFF'], ['Y', '風の強さ（無風 → 弱 → 中 → 強）'], ['C', '視点（操縦者目線 ⇄ 一人称。一人称は快適モードで速さ・旋回を抑えます）']]), more: [] },
   exam: { kind: 'VR', world: 2, room: false, fields: ['name', 'stick', 'wind'], pcFields: ['name', 'wind'], start: 'VRを開始',
     desc: ['無人航空機操縦士（一等・二等）の実地試験で出される6科目を、VRの練習場で練習します。', '地面に立ち、試験員の指示（音声と字幕）に従って飛ばします。', '判定のある試験は 1 回ごとに記録され、終了後に自動のアドバイスが出ます（公式の採点・指導ではありません）。'],
-    need: [UI_WARN_VR, 'コントローラーが必要です。', '記録は受験者名ごとに分かれます（空欄は「ゲスト」）。', '広めの場所で、周囲の安全を確認してから開始してください。'],
+    need: [UI_WARN_VR, 'コントローラーが必要です。', '記録は受験者名ごとに分かれます（空欄は「ゲスト」）。', '広めの場所で、周囲の安全を確認してから開始してください。', UI_EXAM_NOTE],
     ctl: (sm) => uiStickRows(sm).concat(UI_EXAM_ROWS), kb: UI_KB_EXAM,
     more: [['左Y長押し', 'フリー練習: 位置安定 ON/OFF'], ['A', 'フリー練習: 風の強さ'], ['再生中', '右スティック左右 = 送り / 上下 = 速さ / A = 次の減点 / 左Y = 前の出来事 / 左トリガー = お手本 / B = 終了'], ['記録ボード中', '右スティック左右 = ページ / 上下 = 選択 / 右トリガー = 再生 / B = 閉じる']] },
   mrexam: { kind: 'MR', world: 3, room: false, fields: ['name', 'stick', 'wind'], pcFields: ['name', 'wind'], start: 'MRを開始',
     desc: ['現実の部屋の床に、実地試験の6科目のコースを縮尺（原寸・3/4・1/2・1/3）で描き、立った位置から目視で飛ばして練習します。', '受験者の位置に立ってコースの正面を向き、右トリガーで配置します。', '判定と記録は試験場（VR）と同じです。'],
-    need: ['必要な広さ: 原寸 21m×15m、3/4 で 15.75m×11.25m、1/2 で 10.5m×7.5m、1/3 で 7m×5m。', 'コントローラーが必要です。', '壁や家具に重なると、赤い枠と警告が出ます。', '広めの場所で、周囲の安全を確認してから開始してください。'],
+    need: ['必要な広さ: 原寸 21m×15m、3/4 で 15.75m×11.25m、1/2 で 10.5m×7.5m、1/3 で 7m×5m。', 'コントローラーが必要です。', '壁や家具に重なると、赤い枠と警告が出ます。', '広めの場所で、周囲の安全を確認してから開始してください。', UI_EXAM_NOTE],
     ctl: (sm) => uiStickRows(sm).concat(UI_MRX_ROWS), kb: [['Enter', '配置（長押しで配置し直し）'], ['[ ]', '縮尺'], [', .', '科目']].concat(UI_KB_EXAM, [['矢印キー / WASD', '飛行（試験場と同じ）']]),
     more: [['HUD', '高度と速度は本番の寸法に換算した値（実寸は小さく併記）']] },
   multi: { kind: 'MR', world: 0, room: true, fields: ['room', 'stick'], pcFields: ['room'], start: 'MRを開始',
@@ -9792,7 +9899,7 @@ const UI_MODES = {
     if (sm !== '1' && sm !== '2') { try { sm = localStorage.getItem('mrdrone.sticks') || ''; } catch (e) { sm = ''; } }
     stickMode = sm === '1' ? 1 : 2; stickEl.value = String(stickMode); }
   stickEl.addEventListener('change', () => { stickMode = stickEl.value === '1' ? 1 : 2; hud.hudInit = false; try { localStorage.setItem('mrdrone.sticks', String(stickMode)); } catch (e) { /* ignore */ } if (cur) renderCtl(); });
-  const windEl = document.getElementById('windsel');         // 試験場の風: ?wind=0|1|2 → 前回の値 → 弱。選び直したら保存
+  const windEl = document.getElementById('windsel');         // 試験場の風: ?wind=0|1|2|3 → 前回の値 → 弱。選び直したら保存
   { let wv = ''; try { wv = new URLSearchParams(location.search).get('wind') || ''; } catch (e) { wv = ''; }
     if (exWindLv(wv) < 0) { try { wv = localStorage.getItem('mrdrone.wind') || ''; } catch (e) { wv = ''; } }
     exSetWind(exWindLv(wv) < 0 ? C.EX_WIND_DEFAULT : exWindLv(wv), false); }
@@ -9895,7 +10002,7 @@ const UI_MODES = {
     sec(nameOf('mrexam'), UI_MRX_ROWS.slice(0, 8), ['MR試験: 床にコースを縮尺で描きます。必要な広さは原寸で幅21m×奥行15m（1/2 なら 10.5m×7.5m、1/3 なら 7m×5m）。HUDの高度と速度は本番の寸法に換算した値（実寸は小さく併記）です。壁や家具に重なると赤い枠と警告が出ます。コントローラーが必要です。']);
     sec(nameOf('multi'), [['左Y', '位置合わせの開始 / 中止（1.5秒長押しで手動の位置合わせを解除）'], ['右トリガー', '位置合わせ中: 点を記録（全員が同じ2点を同じ順に）']], ['VRワールド（自然・試験場）では位置合わせは不要です。chrome://flags の「WebXR experiments」が有効なら、位置合わせは自動です。']);
     sec('PCプレビュー（キーボード）', UI_KB_MR, ['自然: G=位置安定 ON/OFF  Y=風の強さ / MR試験: Enter=配置（長押しで配置し直し） [ ]=縮尺  , .=科目']);
-    sec('試験場・MR試験（キーボード）', UI_KB_EXAM, []);
+    sec('試験場・MR試験（キーボード）', UI_KB_EXAM.filter((r) => r !== UI_KB_PAD), ['ゲームパッド／USB送信機は上の「PCプレビュー」と同じ割り当てです（A = M なので試験場ではお手本）。']);   // ゲームパッドの行は上の表に1回だけ
     sec('PCで観戦（キーボード・マウス）', UI_KB_VIEW, []);
   }
   $('keysBtn').addEventListener('click', () => { renderKeys(); showScreen('keys'); $('kBack').focus({ preventScroll: true }); });
