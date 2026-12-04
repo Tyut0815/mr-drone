@@ -33,7 +33,7 @@ jobs:
         run: node tools/qa/run.mjs --ref 2e53c29
       - name: summary
         if: always()
-        run: test -f tools/qa/out/report.md && cat tools/qa/out/report.md >> "$GITHUB_STEP_SUMMARY" || echo "report.md がありません" >> "$GITHUB_STEP_SUMMARY"
+        run: test -f tools/qa/out/report.md && { cat tools/qa/out/report.md; cat tools/qa/out/report.md >> "$GITHUB_STEP_SUMMARY"; } || echo "report.md がありません" | tee -a "$GITHUB_STEP_SUMMARY"   # ログにも出す (成果物を取れない環境から読めるように)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
