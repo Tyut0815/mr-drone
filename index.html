@@ -7857,8 +7857,10 @@ function padParseAxes(str) {                                 // '3,-2,0,-1' → 
   return r;
 }
 const PAD_Q = (() => { try { const q = new URLSearchParams(location.search); return { off: q.get('pad') === '0', axes: padParseAxes(q.get('padaxes')) || PAD_AXES_DEF }; } catch (e) { return { off: false, axes: PAD_AXES_DEF }; } })();
-const pad = { idx: -1, id: '', std: false, prev: [], map: PAD_Q.axes, on: !PAD_Q.off, held: [] };   // held: ボタンの押下中として keys に入れたコード (離した時に外す)
-const PAD_BTN = [[0, 'KeyM'], [1, 'KeyT'], [2, 'KeyH'], [3, 'KeyY'], [4, 'KeyU'], [5, 'KeyC'], [6, 'KeyG'], [9, 'KeyN']];   // 標準配置: A/×=自動⇄手動 B/○=離着陸 X/□=HUD Y/△=科目・風 LB=やり直し RB=視点 LT=表示切替 Start=ワールド切替 (RT=呼び戻しは軸と同様に毎フレーム)
+const pad = { idx: -1, id: '', std: false, prev: [], map: PAD_Q.axes, on: !PAD_Q.off, held: [], bc: [] };   // held: ボタンの押下中として keys に入れたコード (離した時に外す) / bc: ボタン番号 → そのボタンで keys に入れたコード
+const PAD_BTN = [[0, 'KeyM'], [1, 'KeyT'], [2, 'KeyH'], [3, 'KeyY'], [4, 'KeyU'], [5, 'KeyC'], [6, 'KeyG'], [9, 'KeyN'],
+  [8, () => (rb.open || rp.on ? 'Escape' : 'Backspace')], [11, 'Space'], [12, 'ArrowUp'], [13, 'ArrowDown'], [14, 'ArrowLeft'], [15, 'ArrowRight']];   // 標準配置: A/×=自動⇄手動 B/○=離着陸 X/□=HUD Y/△=科目・風 LB=やり直し RB=視点 LT=表示切替 Start=ワールド切替 Back=終了メニュー (再生・記録ボード中は Esc = 閉じる) 右スティック押し込み=Space 十字キー=矢印キー (押している間 keys に入る = 再生の送りも同じ) (RT=呼び戻しは軸と同様に毎フレーム)
+const PAD_XIT_CLOSE = [1, 8];                                // 終了メニュー中: B / Back = 続ける (閉じる)。終了 (xitEnd) はパッドに割り当てない (誤って終わらせないため。Enter キー / マウスで)
 /** 軸 → [左X, 左Y, 右X, 右Y] (-1..1、Y は上 = +1)。純粋関数: 範囲外の番号・NaN は 0 */
 function padAxes(gp, sp) {
   const ax = (gp && gp.axes) || [], m = sp || PAD_AXES_DEF, o = [0, 0, 0, 0];
@@ -7874,14 +7876,18 @@ function padPick() {                                         // 接続中の最�
   return null;
 }
 function padRelease(gp) {                                    // keys に入れたコードを外し、ボタンの前回状態を今の状態にそろえる (押したまま操作可能に戻っても新規押下にしない)
-  for (const c of pad.held) keys.delete(c); pad.held.length = 0;
+  for (const c of pad.held) keys.delete(c); pad.held.length = 0; pad.bc.length = 0;
   const b = gp && gp.buttons; pad.prev.length = 0; if (b) for (let i = 0; i < b.length; i++) pad.prev[i] = !!(b[i] && b[i].pressed);
 }
 function readGamepad() {
   if (!pad.on) return;
   const gp = padPick();
   if (!gp) { if (pad.held.length) padRelease(null); rec.rs.x = 0; return; }   // (外れた時に右スティックのシークが残らないように。デスクトップで rec.rs.x を書くのはここだけ)
-  if (renderer.xr.isPresenting || !startEl.classList.contains('hidden') || xit.open || spec.on) { padRelease(gp); rec.rs.x = 0; return; }   // キーボードの keydown と同じ条件で受け付けない
+  if (renderer.xr.isPresenting || !startEl.classList.contains('hidden') || spec.on) { padRelease(gp); rec.rs.x = 0; return; }   // キーボードの keydown と同じ条件で受け付けない
+  if (xit.open) {                                            // 終了メニュー: 軸は無視、B / Back の新規押下だけ = 閉じる (前回状態は padRelease がそろえるので、閉じた後も押したままのボタンは発火しない)
+    const b = pad.std ? gp.buttons || [] : [], close = PAD_XIT_CLOSE.some((i) => !!(b[i] && b[i].pressed) && !pad.prev[i]);
+    padRelease(gp); rec.rs.x = 0; if (close) xitClose(); return;
+  }
   const a = padAxes(gp, pad.map), mx = (k, g) => (Math.abs(g) > Math.abs(k) ? g : k);
   const lx = world.ex ? shapeYaw(a[0]) : shape(a[0]), ly = shape(a[1]), rx = shape(a[2]), ry = shape(a[3]);   // XRコントローラーと同じカーブ
   input.lx = mx(input.lx, lx); input.rx = mx(input.rx, rx);
@@ -7890,10 +7896,11 @@ function readGamepad() {
   if (!pad.std) return;                                      // 送信機など: 軸だけ
   const b = gp.buttons || [];
   if (b[7] && b[7].value > 0.5) input.recall = true;         // RT = 呼び戻し (キーボードの R と OR)
-  for (const [i, c] of PAD_BTN) {
+  for (const [i, f] of PAD_BTN) {
     const p = !!(b[i] && b[i].pressed), was = !!pad.prev[i]; pad.prev[i] = p;
-    if (p && !was) { const had = keys.has(c); deskKeyDown(c, false); if (!had && keys.has(c)) pad.held.push(c); }   // キーボードで押しているコードは外さない
-    else if (!p && was) { const k = pad.held.indexOf(c); if (k >= 0) { pad.held.splice(k, 1); keys.delete(c); } }
+    if (p && !was) { const c = typeof f === 'function' ? f() : f, had = keys.has(c); deskKeyDown(c, false); if (!had && keys.has(c)) { pad.held.push(c); pad.bc[i] = c; } }   // キーボードで押しているコードは外さない。押した時のコードを覚える (Back は状態で変わるため)
+    else if (!p && was) { const c = pad.bc[i]; pad.bc[i] = ''; const k = c ? pad.held.indexOf(c) : -1; if (k >= 0) { pad.held.splice(k, 1); keys.delete(c); } }
+    if (xit.open) return;                                    // Back で終了メニューが開いた: 残りのボタンは次のフレームから (メニュー側の判定へ)
   }
 }
 function padNotice(t) {                                      // 開始画面 = #msg / 試験場・自然 = 画面の通知 (XR中はコンソールだけ)。表示先が無くても投げない
@@ -9839,7 +9846,7 @@ const UI_HAND = 'コントローラーなし（ハンドトラッキング）の
 const UI_WARN_VR = 'VRでは周囲が見えません。その場から動かずに操作してください';
 const UI_EXAM_NOTE = '採点・合否はアプリ独自の参考です。国交省の実地試験実施細則に沿って作っていますが、本番の合否を保証するものではありません。';   // 練習用の目安であることを開始前に伝える (類似アプリと同じ注記)
 const UI_NET_NEED = ['同じ Wi-Fi（同じネットワーク）につないだ端末どうしで飛ばします。', '全員が同じルーム名を入力してください（大文字小文字・空白も同じに）。'];
-const UI_KB_PAD = ['ゲームパッド／USB送信機', '左右スティック = 操縦（スティックの割り当てに従う）、RT = 呼び戻し（R）。ボタンは同じキーと同じ働き: A = M、B = T、X = H、Y = Y、LB = U、RB = C、LT = G、Start = N。送信機などはスティック（軸）だけ。軸の並べ替え・反転は URL に ?padaxes=0,1,2,3（- で反転）。送信機のスロットルはばねで中央に戻らないので、ホバーは中央で保持'];   // PC (XR非提示中) のみ。readGamepad
+const UI_KB_PAD = ['ゲームパッド／USB送信機', '左右スティック = 操縦（スティックの割り当てに従う）、RT = 呼び戻し（R）。ボタンは同じキーと同じ働き: A = M、B = T、X = H、Y = Y、LB = U、RB = C、LT = G、Start = N、十字キー = 矢印キー、右スティック押し込み = Space。Back = 終了メニュー（再生・記録ボードでは閉じる）、終了メニューは B / Back で閉じる。送信機などはスティック（軸）だけ。軸の並べ替え・反転は URL に ?padaxes=0,1,2,3（- で反転）。送信機のスロットルはばねで中央に戻らないので、ホバーは中央で保持'];   // PC (XR非提示中) のみ。readGamepad
 const UI_KB_EXAM = [['T', '始動 → ↑ で離陸'], ['Y', '科目の切替'], ['M', 'お手本'], ['G', '本番 / 補助表示'], ['U', 'やり直し'], ['K', '位置安定 ON/OFF（フリー練習）'], ['B', '記録ボード'], ['P', '直前の飛行を再生（Space=再生/停止 ←→=送り ↑↓=速さ E/Q=次/前の出来事 O=お手本 Esc=終了）'], ['Backspace', '終了メニュー（Enter = 終了してメニューへ / Esc = 続ける）'], UI_KB_PAD];
 const UI_KB_MR = [['WASD', '前後左右'], ['矢印キー', '上下・旋回'], ['T', '離着陸'], ['M', '自動 ⇄ 手動'], ['R', '呼び戻し'], ['H', 'HUD表示'], ['V', 'ドローン視点'], ['N', 'ワールド切替'], ['Backspace', '終了メニュー（Enter = 終了してメニューへ / Esc = 続ける）'], ['ドラッグ', '視点'], UI_KB_PAD];
 const UI_KB_VIEW = [['ドラッグ', '回転'], ['ホイール', 'ズーム'], ['右ドラッグ / Shift+ドラッグ', '移動'], ['F', '全体表示'], ['T', '真上'], ['N', 'MR部屋 → VR自然 → 試験場の表示切替'], ['1〜9, 0 / 名簿の行', '追尾'], ['Esc', '追尾解除']];
