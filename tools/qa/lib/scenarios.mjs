@@ -1780,7 +1780,8 @@ async function reopenWith(page, ctx, query) {
 }
 /** 1P のお手本を 1 回。走っている間 約 0.2 秒ごとに exPace() を読み、同じ同期区間で exPaceOf・HUD の描画の前後の試験の状態 (点数・減点・発言の記録・結果・経過) が変わらないことを確かめる */
 async function paceDemo(page, disp) {
-  await page.evaluate((v) => { const d = window.__drone; d.ex.disp = v; d.exApplyDisp(); }, disp);
+  // ex.log は exRestart でも消えない (直近 60 件を持ち越す) ので、この回の発言だけを比べるために、始める前の最後の行を印にする
+  await page.evaluate((v) => { const d = window.__drone, L = d.ex.log; d.ex.disp = v; d.exApplyDisp(); window.__qaLogMark = L.length ? L[L.length - 1] : null; }, disp);
   let stop = false;
   const poll = (async () => {
     const S = [];
@@ -1799,7 +1800,7 @@ async function paceDemo(page, disp) {
   let r;
   try { r = await exDemoRun(page); } finally { stop = true; }
   const S = await poll;
-  const fin = await page.evaluate(() => { const e = window.__drone.ex; return { score: e.score, res: e.res, log: e.log.map((l) => l.txt), faults: e.faults.map((f) => `${f.fail ? '不' : '-' + f.pts} ${f.name}`), after: window.__drone.exPace() }; });
+  const fin = await page.evaluate(() => { const e = window.__drone.ex, m = window.__qaLogMark, i = m ? e.log.indexOf(m) : -1; return { score: e.score, res: e.res, log: e.log.slice(i + 1).map((l) => l.txt), logAll: e.log.length, faults: e.faults.map((f) => `${f.fail ? '不' : '-' + f.pts} ${f.name}`), after: window.__drone.exPace() }; });
   return { r, S, fin };
 }
 async function pace(ctx) {
@@ -1903,7 +1904,7 @@ async function pace(ctx) {
     const nullWhenRun = A.S.filter((s) => s.started && !s.res && !s.p);
     Object.assign(res.metrics, { paceSamples: ps.length, paceElFirst: els.length ? round(els[0], 1) : null, paceElLast: els.length ? round(els[els.length - 1], 1) : null, paceLimit: it.limit, demoScoreA: A.fin.score, demoScoreB: B.fin.score, demoResA: A.fin.res, demoResB: B.fin.res });
     res.notes.push(`(e) 1P お手本 (補助表示): 目安の標本 ${ps.length} (経過 ${els.length ? round(els[0], 1) : '-'} → ${els.length ? round(els[els.length - 1], 1) : '-'} s / 制限 ${it.limit} s。例「${ps.length ? ps[ps.length - 1].p.txt : '-'}」) / 結果 res=${A.fin.res} ${A.fin.score} 点 減点 ${A.fin.faults.length} 件 / 終了後の exPace()=${JSON.stringify(A.fin.after)} / 字幕 特大: キャンバス ${capAfter.H} px・縦倍率 ${round(capAfter.sy, 3)}・上端 ${round(capAfter.top, 4)} m`);
-    res.notes.push(`(e) 本番表示 (目安なし・同じ乱数種) の 2 回目: res=${B.fin.res} ${B.fin.score} 点 減点 ${B.fin.faults.length} 件 / 発言 ${A.fin.log.length}・${B.fin.log.length} 件`);
+    res.notes.push(`(e) 本番表示 (目安なし・同じ乱数種) の 2 回目: res=${B.fin.res} ${B.fin.score} 点 減点 ${B.fin.faults.length} 件 / 発言 ${A.fin.log.length}・${B.fin.log.length} 件 (ex.log 全体 ${A.fin.logAll}・${B.fin.logAll} 件)`);
     if (!A.r.done || A.fin.res !== 3) res.failures.push(`(e) お手本 (補助表示) が最後まで飛ばない、または結果が「お手本」でない (done=${A.r.done} res=${A.fin.res} ${A.r.failWhy})`);
     if (!B.r.done || B.fin.res !== 3) res.failures.push(`(e) お手本 (本番表示) が最後まで飛ばない、または結果が「お手本」でない (done=${B.r.done} res=${B.fin.res} ${B.r.failWhy})`);
     for (const [tag, r] of [['補助表示', A.r], ['本番表示', B.r]]) { if (r.w.nan) res.failures.push(`(e) ${tag}: 位置が NaN (${r.w.nan} フレーム)`); if (r.judgeErr) res.failures.push(`(e) ${tag}: 判定の例外 (ex.judgeErr=${r.judgeErr}): ${r.judgeLast}`); }
@@ -1919,8 +1920,284 @@ async function pace(ctx) {
     if (Math.abs(capAfter.top - (-0.34 + 0.45 * 176 / 1024)) > 1e-4) res.failures.push(`(e) XR 中の字幕の板の上端 ${round(capAfter.top, 4)} m が標準と違う (期待 ${round(-0.34 + 0.45 * 176 / 1024, 4)} m。上端を保って下へ伸ばす)`);
     if (A.fin.res === 3 && B.fin.res === 3) {
       if (A.fin.score !== B.fin.score || A.fin.faults.join('|') !== B.fin.faults.join('|')) res.failures.push(`(e) 目安あり (補助表示) と なし (本番表示) で同じ乱数種のお手本の得点・減点が違う: ${A.fin.score} 点 [${A.fin.faults.join(' / ')}] ・ ${B.fin.score} 点 [${B.fin.faults.join(' / ')}] (お手本が決定的でなくなった可能性もある)`);
-      if (A.fin.log.join('|') !== B.fin.log.join('|')) res.notes.push(`⚠ (e) 2 回の発言の記録 (ex.log) が違う (判定はしない): ${A.fin.log.length} 件 / ${B.fin.log.length} 件`);
+      // ex.log は回をまたいで積み上がる (直近 60 件) ので、各回で増えた分だけを比べる。同じ乱数種のお手本なら、表示の違いで発言は変わらない
+      if (A.fin.log.join('|') !== B.fin.log.join('|')) { const k = A.fin.log.findIndex((t, j) => t !== B.fin.log[j]); res.failures.push(`(e) 同じ乱数種のお手本で、その回の発言 (ex.log の増えた分) が違う: ${A.fin.log.length} 件 / ${B.fin.log.length} 件、${k + 1} 件目「${A.fin.log[k]}」/「${B.fin.log[k]}」`); }
     }
+  });
+}
+
+// ---------------------------------------------------------------- section: 区間練習 (v1.7)。科目の 1 区間だけを、試験と同じ判定・指示で繰り返す。記録・ベスト・通し・助言には残さない
+// 1P (ピルエット) と 2X (異常事態) の全区間をお手本で通し、もう一度 (左トリガー長押し / U / exRestartHold)・B で始める・切替 (K / 左Y長押し / パッド R3) を確かめる。
+// 前後で本物の IndexedDB の行数・ベスト得点 (localStorage mrdrone.exbest*) が変わらず、最後の 1P の試験 (全体のお手本) が最初と同じ結果になる
+const SEC_EXPECT = { '1P': ['離陸・ホバリング', 'ピルエット', '着陸'], '2X': ['離陸・ホバリング', '往復飛行', '異常事態・緊急着陸'] };
+const SEC_SUBJ = [[EX_P, '1P'], [2, '2X']];   // EX_ITEMS[2] = 2X (二等 異常事態における飛行。位置安定 OFF)
+async function secFeatures(page) {
+  return page.evaluate(() => {
+    const d = window.__drone, ver = (document.getElementById('ver') || {}).textContent || '';
+    return { ver, ok: !!(d && ['exSecList', 'exSecPose', 'exSecCycle', 'exSecGo', 'exSecEnd', 'exYLong'].every((k) => typeof d[k] === 'function')) };
+  });
+}
+/** 保存の中身: 本物の IndexedDB の行数・メモリの控え・ベスト得点 (localStorage)・記録の状態 */
+async function secStore(page) {
+  return page.evaluate(async () => {
+    const d = window.__drone, r = d.rec, s = d.store;
+    try { await d.storeOpen(); await s.chain; } catch (e) { /* 保存が使えない環境でも続ける (mode で分かる) */ }
+    const o = { mode: s.mode, att: -1, trk: -1, nPut: s.nPut, memA: s.mem.a.size, memT: s.mem.t.size, rows: d.storeRows(d.prof.name).length, last: r.last ? r.last.id : null, lastDemo: r.lastDemo ? r.lastDemo.id : null, err: r.err, errLast: r.errLast, aborted: r.aborted, best: '' };
+    if (s.mode === 'idb' && s.db) {
+      const p = (q) => new Promise((ok, ng) => { q.onsuccess = () => ok(q.result); q.onerror = () => ng(q.error); });
+      const tx = s.db.transaction(['attempts', 'tracks'], 'readonly');
+      o.att = await p(tx.objectStore('attempts').count()); o.trk = await p(tx.objectStore('tracks').count());
+    }
+    const b = [];
+    for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith('mrdrone.exbest')) b.push([k, localStorage.getItem(k)]); }
+    o.best = JSON.stringify(b.sort((x, y) => (x[0] < y[0] ? -1 : 1)));
+    return o;
+  });
+}
+const secDiff = (a, b, keys) => keys.filter((k) => a[k] !== b[k]).map((k) => `${k}: ${a[k]} → ${b[k]}`);
+const secState = (page) => page.evaluate(() => {
+  const d = window.__drone, e = d.ex, s = e.sec;
+  return { item: e.item, id: d.EX_ITEMS[e.item].id, sec: s ? { k: s.k, name: s.name, s0: s.s0, s1: s.s1, n: s.n, air: s.air, x: s.x, z: s.z, y: s.y, yaw: s.yaw, rep: s.rep } : null,
+    nSteps: e.steps.length, lastK: e.steps.length ? e.steps[e.steps.length - 1].k : '', si: e.si, gap: e.gap, res: e.res, score: e.score, nf: e.faults.length, armed: e.armed, state: d.sim.state, mode: d.sim.mode, demo: e.demo,
+    notice: e.notice, fade: d.fade.phase, hold: e.hold, free: e.free, lx: d.pos.x - e.ox, lz: d.pos.z - e.oz, h: d.pos.y - d.sim.groundY, yaw: d.sim.yaw, instr: d.exInstr() };
+});
+/** 全体の 1P のお手本 (exDemoRun) と、その回に増えた発言 (ex.log は回をまたいで残るので、始める前の最後の行を印にする) */
+async function secFullDemo(page) {
+  await page.evaluate(() => { const L = window.__drone.ex.log; window.__qaLogMark = L.length ? L[L.length - 1] : null; });
+  const t0 = Date.now(), r = await exDemoRun(page);
+  r.wall = (Date.now() - t0) / 1000;
+  r.log = await page.evaluate(() => { const e = window.__drone.ex, m = window.__qaLogMark, i = m ? e.log.indexOf(m) : -1; return e.log.slice(i + 1).map((l) => l.txt); });
+  r.score = await page.evaluate(() => window.__drone.ex.score);
+  return r;
+}
+/** 今の区間をお手本 (A) で通す。結果 (res) が出るまで。XRフレームごとに NaN・通った手順・記録の有無を見る */
+async function secDemo(page, capSimSec = 120) {
+  const st = await page.evaluate(() => {
+    const d = window.__drone, e = d.ex, L = e.log;
+    window.__qaLogMark = L.length ? L[L.length - 1] : null;
+    const w = window.__qaSec = { n: 0, nan: 0, nanAt: null, siMin: 99, siMax: -1, recOn: 0, ks: [] };
+    window.__qaAfterXrFrame = () => {
+      const p = d.pos; w.n++;
+      if (!Number.isFinite(p.x + p.y + p.z) || !Number.isFinite(e.score) || !Number.isFinite(e.t)) { if (!w.nan++) w.nanAt = { t: d.sim.t, k: e.step ? e.step.k : '-' }; return; }
+      if (e.si < w.siMin) w.siMin = e.si; if (e.si > w.siMax) w.siMax = e.si;
+      if (d.rec.on && !d.rec.ended) w.recOn++;
+      const k = e.step ? e.step.k : '-'; if (w.ks[w.ks.length - 1] !== k) w.ks.push(k);
+    };
+    const j0 = e.judgeErr; d.exDemoToggle(); const s = e.sec;
+    return { t: d.sim.t, j0, mode: d.sim.mode, demo: e.demo, armed: e.armed, state: d.sim.state, si: e.si, gap: e.gap, lx: d.pos.x - e.ox, lz: d.pos.z - e.oz, h: d.pos.y - d.sim.groundY, yaw: d.sim.yaw,
+      sec: s ? { k: s.k, name: s.name, s0: s.s0, s1: s.s1, n: s.n, air: s.air, x: s.x, z: s.z, y: s.y, yaw: s.yaw, rep: s.rep } : null };
+  });
+  const t0 = Date.now();
+  const done = await page.waitForFunction(([t, cap]) => { const d = window.__drone; return d.ex.res !== 0 || d.sim.t > t + cap; }, [st.t, capSimSec], { polling: 100, timeout: 200000 }).then(() => true, () => false);
+  await waitFrames(page, 3);
+  const fin = await page.evaluate((j0) => {
+    const d = window.__drone, e = d.ex, m = window.__qaLogMark, i = m ? e.log.indexOf(m) : -1, w = window.__qaSec;
+    window.__qaAfterXrFrame = null;
+    let hud = 'ok'; try { d.exDrawHud(); } catch (er) { hud = String(er && er.message || er).slice(0, 80); }
+    const bd = d.exBoardData();
+    return { w, res: e.res, failWhy: e.failWhy, score: e.score, nded: e.faults.filter((f) => !f.fail).length, faults: e.faults.map((f) => `${f.fail ? '不' : '-' + f.pts} ${f.name}`), si: e.si, nSteps: e.steps.length,
+      lastK: e.steps.length ? e.steps[e.steps.length - 1].k : '', log: e.log.slice(i + 1).map((l) => l.txt), instr: d.exInstr(), bdSec: bd.sec, bdBest: bd.best, best: e.best, runN: e.run.n,
+      judge: e.judgeErr - j0, judgeLast: e.judgeLast, recOn: !!(d.rec.on && !d.rec.ended), recCur: !!d.rec.cur, simT: d.sim.t, hud, say: e.say };
+  }, st.j0);
+  fin.simDur = fin.simT - st.t; fin.done = done && fin.res !== 0; fin.wall = (Date.now() - t0) / 1000;
+  return { st, fin };
+}
+function secJudgeDemo(res, tag, D, name) {
+  const { st, fin } = D, s = st.sec;
+  res.notes.push(`${tag}: お手本 res=${fin.res} sim ${round(fin.simDur, 1)}s (${round(fin.wall, 0)}s) 手順 ${s ? s.s0 + '〜' + (s.s1 - 1) : '-'} [${fin.w.ks.join('→')}] 区間の減点 ${100 - fin.score} 点 ${fin.nded} 件 / 発言 ${fin.log.join(' / ')}`);
+  if (!s || s.name !== name) { res.failures.push(`${tag}: お手本の開始時の区間が「${s ? s.name : 'なし'}」(期待「${name}」)`); return; }
+  if (st.mode !== 0 || !st.demo || !st.armed) res.failures.push(`${tag}: お手本を始められない (mode=${st.mode} demo=${st.demo} armed=${st.armed})`);
+  if (s.air) {
+    const dp = Math.hypot(st.lx - s.x, st.lz - s.z), dh = Math.abs(st.h - s.y), dy = Math.abs(st.yaw - s.yaw);
+    if (st.state !== 2 || st.si !== s.s0 - 1 || !(st.gap > 0) || dp > 1e-6 || dh > 1e-6 || dy > 1e-9) res.failures.push(`${tag}: 区間の始まりに置かれない (state=${st.state} 手順 ${st.si} (期待 ${s.s0 - 1}) gap=${st.gap} 位置のずれ ${round(dp, 4)} m 高度のずれ ${round(dh, 4)} m 機首のずれ ${round(dy, 5)})`);
+  } else if (st.state !== 0 || st.si !== 0) res.failures.push(`${tag}: 離陸の区間が地上の待機から始まらない (state=${st.state} 手順 ${st.si})`);
+  if (!fin.done || fin.res !== 3) res.failures.push(`${tag}: お手本が区間の終わりまで飛ばない (res=${fin.res} ${fin.failWhy} sim ${round(fin.simDur, 1)}s 手順 ${fin.si}/${fin.nSteps} [${fin.w.ks.join('→')}])`);
+  if (fin.w.nan) res.failures.push(`${tag}: 位置・点数が NaN (${fin.w.nan} フレーム。最初 ${JSON.stringify(fin.w.nanAt)})`);
+  if (fin.judge) res.failures.push(`${tag}: 判定の例外 (ex.judgeErr +${fin.judge}): ${fin.judgeLast}`);
+  if (fin.w.recOn || fin.recOn || fin.recCur) res.failures.push(`${tag}: 区間練習なのに記録が始まった (記録中のフレーム ${fin.w.recOn} rec.on=${fin.recOn} rec.cur=${fin.recCur})`);
+  if (fin.w.siMin < (s.air ? s.s0 - 1 : 0)) res.failures.push(`${tag}: 区間より前の手順 ${fin.w.siMin} を飛んだ (区間は ${s.s0} から)`);
+  if (fin.res === 3) {
+    if (fin.si !== fin.nSteps - 1 || fin.w.siMax !== fin.nSteps - 1) res.failures.push(`${tag}: 区間の最後の手順まで進まずに終わった (手順 ${fin.si} 最大 ${fin.w.siMax} / ${fin.nSteps})`);
+    if (s.k < s.n - 1 ? fin.nSteps !== s.s1 : fin.lastK !== 'land') res.failures.push(`${tag}: 区間の後の手順が残っている、または最後の区間が着陸で終わらない (手順 ${fin.nSteps} 区間の終わり ${s.s1} 最後 ${fin.lastK})`);
+    const L = fin.log, want0 = 'お手本飛行を始めます';
+    if (L[0] !== want0 || (s.air && L[1] !== '区間練習を始めます。' + name) || L[L.length - 1] !== '区間練習を終わります' || L.length < 3) res.failures.push(`${tag}: 試験員の発言が違う: ${L.join(' / ')} (期待: ${want0}${s.air ? ' / 区間練習を始めます。' + name : ''} / 区間の指示 … / 区間練習を終わります)`);
+    if (L.some((t) => t === '試験終了です' || t === 'お手本飛行を終わります' || /^不合格/.test(t))) res.failures.push(`${tag}: 区間練習で試験の終わりの発言が出た: ${L.join(' / ')}`);
+    if (!fin.instr[1].includes(`区間の減点 ${100 - fin.score} 点（${fin.nded} 件）`) || !fin.instr[1].includes('もう一度')) res.failures.push(`${tag}: 区間の結果の表示が違う:「${fin.instr.join(' | ')}」(期待「区間の減点 ${100 - fin.score} 点（${fin.nded} 件）… もう一度」)`);
+  }
+  if (fin.bdSec !== name || fin.bdBest !== -1 || fin.best !== -1 || fin.runN !== 0) res.failures.push(`${tag}: 掲示板・ベスト・通しが区間練習の扱いでない (掲示板の区間「${fin.bdSec}」 best=${fin.bdBest} ex.best=${fin.best} 通し ${fin.runN})`);
+  if (fin.hud !== 'ok') res.failures.push(`${tag}: HUD の描画で例外: ${fin.hud}`);
+}
+/** もう一度: how = 'trigger' (XR 左トリガー長押し) / 'key' (U = パッドの LB) / 'call' (exRestartHold) */
+async function secAgain(page, how) {
+  const b = await page.evaluate(() => { const e = window.__drone.ex; e.notice = ''; return e.sec ? { k: e.sec.k, name: e.sec.name, rep: e.sec.rep } : null; });
+  let fired = true;
+  if (how === 'trigger') {
+    await page.evaluate(() => window.__xrdev.controllers.left.updateButtonValue('trigger', 1));
+    fired = await page.waitForFunction(() => /^もう一度|^やり直し/.test(window.__drone.ex.notice), null, { polling: 30, timeout: 8000 }).then(() => true, () => false);
+    await page.evaluate(() => window.__xrdev.controllers.left.updateButtonValue('trigger', 0));
+    await waitFrames(page, 3);
+  } else if (how === 'key') await page.evaluate(() => { const d = window.__drone, had = d.keys.has('KeyU'); d.deskKeyDown('KeyU', false); if (!had) d.keys.delete('KeyU'); });
+  else await page.evaluate(() => window.__drone.exRestartHold());
+  return { b, a: await secState(page), fired };
+}
+function secJudgeAgain(res, tag, how, R) {
+  const { b, a, fired } = R, s = a.sec;
+  res.notes.push(`${tag}: もう一度 (${how}) → 区間 ${s ? s.k + 1 + ' ' + s.name : 'なし'} ${s ? s.rep : '-'} 回目 手順 ${a.si} gap=${round(a.gap, 2)} state=${a.state} 「${a.notice}」`);
+  if (!fired) { res.failures.push(`${tag}: 左トリガー長押しでもう一度にならない (知らせ「${a.notice}」)`); return; }
+  if (!b || !s || s.k !== b.k || s.name !== b.name) { res.failures.push(`${tag}: もう一度で区間が変わった (${b ? b.name : 'なし'} → ${s ? s.name : 'なし'})`); return; }
+  if (s.rep !== b.rep + 1) res.failures.push(`${tag}: もう一度の回数が ${b.rep} → ${s.rep} (期待 +1)`);
+  if (a.mode !== 1 || a.demo || a.res !== 0 || a.score !== 100 || a.nf !== 0 || !a.armed) res.failures.push(`${tag}: もう一度の後が手動・始動済み・減点なしの区間の始まりでない (mode=${a.mode} demo=${a.demo} res=${a.res} ${a.score} 点 減点 ${a.nf} armed=${a.armed})`);
+  if (s.air) {
+    if (a.state !== 2 || a.si < s.s0 - 1 || a.si > s.s0 || Math.hypot(a.lx - s.x, a.lz - s.z) > 0.5 || Math.abs(a.h - s.y) > 0.5) res.failures.push(`${tag}: もう一度で区間の始まり (空中) に置かれない (state=${a.state} 手順 ${a.si} (期待 ${s.s0 - 1}) 位置 ${round(a.lx, 2)},${round(a.lz, 2)} 高度 ${round(a.h, 2)} 期待 ${s.x},${s.z} ${s.y})`);
+    if (a.si === s.s0 - 1 && (!(a.gap > 0) || a.instr[1] !== '指示をお待ちください（その場で止まったまま）')) res.failures.push(`${tag}: もう一度の後、最初の指示を待つ表示でない (gap=${a.gap}「${a.instr.join(' | ')}」)`);
+  } else if (a.state !== 0 || a.si !== 0) res.failures.push(`${tag}: 離陸の区間のもう一度が地上の待機でない (state=${a.state} 手順 ${a.si})`);
+  if (s.k < s.n - 1 ? a.nSteps !== s.s1 : a.lastK !== 'land') res.failures.push(`${tag}: もう一度の後の手順の数 ${a.nSteps} (区間の終わり ${s.s1} 最後 ${a.lastK})`);
+  if (a.notice !== 'もう一度：' + s.name) res.failures.push(`${tag}: もう一度の知らせ「${a.notice}」(期待「もう一度：${s.name}」)`);
+}
+async function section(ctx) {
+  const res = newResult(), T0 = Date.now();
+  return withPage(ctx, res, (c) => openWith(c, 'debug'), async ({ page }) => {
+    const f = await secFeatures(page);
+    if (!f.ok) { skipScenario(ctx, res, `区間練習 (__drone.exSecList / exSecCycle / exSecGo …) が無い版 (${f.ver})`); return; }
+    await startViaUi(page, 'exam');
+    await waitReady(page, 2).catch((e) => { throw new Error(`試験場に入れない: ${firstLine(e)}`); });
+    await waitFrames(page, 10);
+    await page.evaluate((n) => { const d = window.__drone; if (d.sim.mode !== 1) d.exDemoStop(); d.exSetItem(n); }, EX_P);
+    const it = await page.evaluate(() => ({ id: window.__drone.EX_ITEMS[window.__drone.ex.item].id, a0: window.__drone.ex.attempt }));
+    if (it.id !== '1P') throw new Error(`科目を 1P にできない (exSetItem(${EX_P}) 後 ${it.id})`);
+    await qaFixedClock(page, 50);
+    const S00 = await secStore(page);
+
+    // (a) 最初に全体の 1P のお手本 (この乱数種の結果を覚える。最後に同じ乱数種でもう一度飛ばして比べる)
+    const base = await secFullDemo(page);
+    const S0 = await secStore(page);
+    res.notes.push(`(a) 全体の 1P お手本: res=${base.res} ${base.score} 点 減点 ${base.faults.length} 件 sim ${round(base.simDur, 1)}s (${round(base.wall, 0)}s) 手順 ${base.w.steps.join('→')} / 保存 ${S0.mode} 要約 ${S0.att} 軌跡 ${S0.trk}`);
+    if (!base.done || base.res !== 3) throw new Error(`全体の 1P のお手本が終わらない (res=${base.res} ${base.failWhy})`);
+    if (S0.lastDemo === S00.lastDemo) res.failures.push('(a) 全体のお手本の記録 (rec.lastDemo) が作られない');
+    if (S0.mode !== 'idb') res.notes.push(`⚠ 保存が IndexedDB でない (store.mode=${S0.mode})。メモリの控えで比べる`);
+    await page.evaluate(() => window.__drone.exDemoStop());
+
+    // (b) 切替: パッドの右スティック押し込み (button 11) の割り当て / K / XR の左Y長押し (1 秒) / exSecCycle で一巡 / フリー練習では区間なし
+    const cb = await page.evaluate(() => {
+      const d = window.__drone, fn = (d.PAD_BTN.find((x) => x[0] === 11) || [])[1], pad = () => (typeof fn === 'function' ? fn() : fn), o = { padExam: pad() };
+      o.names = d.exSecList(d.ex.item, d.ex.steps).map((q) => q.name); o.full = d.ex.steps.length;
+      const had = d.keys.has('KeyK'); d.deskKeyDown('KeyK', false); if (!had) d.keys.delete('KeyK');
+      o.k = d.ex.sec ? d.ex.sec.k : null; o.notice = d.ex.notice; o.instr = d.exInstr(); o.nSteps = d.ex.steps.length; o.armed = d.ex.armed; o.state = d.sim.state;
+      return o;
+    });
+    res.notes.push(`(b) 1P の区間: ${cb.names.join(' / ')} (全体 ${cb.full} 手順) / パッド button 11 → ${cb.padExam} / K → 区間 ${cb.k}「${cb.notice}」「${cb.instr.join(' | ')}」`);
+    if (cb.names.join('|') !== SEC_EXPECT['1P'].join('|')) res.failures.push(`(b) 1P の区間が「${cb.names.join(' / ')}」(期待「${SEC_EXPECT['1P'].join(' / ')}」)`);
+    if (cb.padExam !== 'KeyK') res.failures.push(`(b) 判定のある科目でパッドの button 11 (右スティック押し込み) が KeyK でない (${cb.padExam})`);
+    if (cb.k !== 0 || cb.notice !== '区間練習 1/3：離陸・ホバリング（Bで開始）' || cb.instr[0] !== '区間練習：離陸・ホバリング' || !/^B=開始/.test(cb.instr[1])) res.failures.push(`(b) K で区間 1 にならない、または表示が違う (区間 ${cb.k}「${cb.notice}」「${cb.instr.join(' | ')}」)`);
+    if (cb.nSteps !== 3 || cb.armed || cb.state !== 0) res.failures.push(`(b) 区間 1 (離陸・ホバリング) の手順が ${cb.nSteps} (期待 3: 待機・離陸・ホバリング)、または停止していない (armed=${cb.armed} state=${cb.state})`);
+    await page.evaluate(() => window.__xrdev.controllers.left.updateButtonValue('y-button', 1));
+    const yl = await page.waitForFunction(() => /^区間練習 2\//.test(window.__drone.ex.notice), null, { polling: 30, timeout: 8000 }).then(() => true, () => false);
+    await page.evaluate(() => window.__xrdev.controllers.left.updateButtonValue('y-button', 0));
+    await waitFrames(page, 6);
+    const y = await secState(page);
+    res.notes.push(`(b) 左Y長押し → ${y.id} 区間 ${y.sec ? y.sec.k + 1 + ' ' + y.sec.name : 'なし'}「${y.notice}」暗転 ${y.fade}`);
+    if (!yl || !y.sec || y.sec.k !== 1 || y.item !== EX_P || y.fade !== 0 || y.notice !== '区間練習 2/3：ピルエット（Bで開始）') res.failures.push(`(b) XR の左Y長押しで次の区間 (ピルエット) にならない、または離した時に科目が変わった (${y.id} 区間 ${y.sec ? y.sec.k : 'なし'}「${y.notice}」暗転 ${y.fade})`);
+    const cy = await page.evaluate((item) => {
+      const d = window.__drone, o = {};
+      o.c3 = d.exSecCycle(); o.k3 = d.ex.sec ? d.ex.sec.k : null; o.c4 = d.exSecCycle(); o.k4 = d.ex.sec ? d.ex.sec.k : null; o.notice4 = d.ex.notice; o.n4 = d.ex.steps.length; o.last4 = d.ex.steps[d.ex.steps.length - 1].k;
+      d.exSetItem(6); const fn = (d.PAD_BTN.find((x) => x[0] === 11) || [])[1]; o.padFree = typeof fn === 'function' ? fn() : fn; o.h0 = d.ex.hold; o.cFree = d.exSecCycle(); d.exYLong(); o.h1 = d.ex.hold; o.secFree = d.ex.sec; d.exYLong();
+      d.exSetItem(item); o.c5 = d.exSecCycle(); o.k5 = d.ex.sec ? d.ex.sec.k : null;
+      return o;
+    }, EX_P).catch((e) => ({ err: firstLine(e) }));
+    if (cy.err) throw new Error(`(b) 区間の切替で例外: ${cy.err}`);
+    res.notes.push(`(b) exSecCycle: → 区間 ${cy.k3} → ${cy.k4 === null ? '全体' : cy.k4}「${cy.notice4}」(${cy.n4} 手順 最後 ${cy.last4}) / フリー練習: パッド button 11 → ${cy.padFree} exSecCycle=${cy.cFree} 左Y長押し = 位置安定 ${cy.h0} → ${cy.h1}`);
+    if (!cy.c3 || cy.k3 !== 2 || !cy.c4 || cy.k4 !== null || cy.notice4 !== '一等 ピルエットホバリング（全体）' || cy.last4 !== 'land' || cy.n4 !== cb.full) res.failures.push(`(b) 最後の区間の次が全体 (試験) に戻らない (区間 ${cy.k3} → ${cy.k4}「${cy.notice4}」${cy.n4} 手順 最後 ${cy.last4}、期待 ${cb.full} 手順)`);
+    if (cy.padFree !== 'Space' || cy.cFree !== false || cy.secFree !== null || cy.h1 === cy.h0) res.failures.push(`(b) フリー練習の扱いが変わった (パッド button 11 → ${cy.padFree}、exSecCycle=${cy.cFree}、区間 ${JSON.stringify(cy.secFree)}、左Y長押しで位置安定 ${cy.h0} → ${cy.h1})`);
+    if (!cy.c5 || cy.k5 !== 0) res.failures.push(`(b) 1P に戻して区間 1 にできない (exSecCycle=${cy.c5} 区間 ${cy.k5})`);
+
+    // (c) 2 科目の全区間: お手本で区間の終わりまで → もう一度 → 次の区間。1P の着陸は手動で降ろし、2X の往復飛行は B で始める
+    let baseWall = base.wall, skipped = 0;
+    const left = () => 285 - (Date.now() - T0) / 1000;   // シナリオの上限 (5 分) までの残り [s]
+    for (const [item, id] of SEC_SUBJ) {
+      let names = cb.names;   // 区間の一覧は全体の計画から (区間を選ぶと後の手順を切り捨てるので、選ぶ前に読む)
+      if (item !== EX_P) names = await page.evaluate((n) => { const d = window.__drone; d.exSetItem(n); const L = d.exSecList(d.ex.item, d.ex.steps).map((q) => q.name); d.exSecCycle(); return L; }, item);
+      const s0 = await secState(page);
+      if (s0.id !== id || !s0.sec || s0.sec.k !== 0) { res.failures.push(`(c) ${id} の区間 1 にできない (${s0.id} 区間 ${s0.sec ? s0.sec.k : 'なし'})`); continue; }
+      if (names.join('|') !== SEC_EXPECT[id].join('|')) res.failures.push(`(c) ${id} の区間が「${names.join(' / ')}」(期待「${SEC_EXPECT[id].join(' / ')}」)`);
+      for (let k = 0; k < SEC_EXPECT[id].length; k++) {
+        const name = SEC_EXPECT[id][k], tag = `(c) ${id} 区間 ${k + 1}「${name}」`;
+        const cur = await secState(page);
+        if (!cur.sec || cur.sec.k !== k) { res.failures.push(`${tag}: 区間 ${k + 1} になっていない (${cur.sec ? cur.sec.k + 1 : 'なし'})`); break; }
+        if (left() < baseWall * 1.6 + 60) { skipped++; res.notes.push(`⚠ ${tag}: 時間の上限が近いので省略 (残り ${round(left(), 0)}s)`); }
+        else {
+          if (id === '2X' && k === 1) {   // B (右手) で始める: 空中の区間はその場へ置いて始動済み
+            await pressBtn(page, 'right', 'b-button');
+            const b = await secState(page), q = b.sec;
+            res.notes.push(`${tag}: B → state=${b.state} armed=${b.armed} 手順 ${b.si} 位置 ${round(b.lx, 2)},${round(b.lz, 2)} 高度 ${round(b.h, 2)} ${q ? q.rep : '-'} 回目「${b.instr.join(' | ')}」`);
+            if (!q || b.state !== 2 || !b.armed || b.si < q.s0 - 1 || b.si > q.s0 || q.rep !== 1 || Math.hypot(b.lx - q.x, b.lz - q.z) > 0.5 || Math.abs(b.h - q.y) > 0.5) res.failures.push(`${tag}: B で区間の始まり (空中・始動済み) から始まらない (state=${b.state} armed=${b.armed} 手順 ${b.si} 回目 ${q ? q.rep : '-'})`);
+            await page.evaluate(() => window.__drone.exResetDrone());
+          }
+          const D = await secDemo(page);
+          baseWall = Math.max(baseWall, D.fin.wall * (45 / Math.max(5, D.fin.simDur)));
+          secJudgeDemo(res, tag, D, name);
+          Object.assign(res.metrics, { [`sec${id}_${k + 1}_sim`]: round(D.fin.simDur, 1), [`sec${id}_${k + 1}_ded`]: 100 - D.fin.score });
+        }
+        const how = id === '1P' && k === 2 ? 'trigger' : id === '2X' && k === 1 ? 'key' : 'call';
+        secJudgeAgain(res, tag, how, await secAgain(page, how));
+        if (id === '1P' && k === 2) {
+          // 手動で着陸 (採点される回)。最初の指示の前に表示の確かめのための減点を 1 つ入れ、指示の後に左スティック下で降ろす。結果は出るが何も残さない
+          const m0 = await page.evaluate(() => { const d = window.__drone, e = d.ex, q = e.sec; const fv = d.exFault(5, 'QAの減点', '区間練習の表示の確認'); return { ok: !!fv, s0: q ? q.s0 : -1, t: d.sim.t }; });
+          await page.waitForFunction((s0) => { const e = window.__drone.ex; return e.si >= s0 || e.res !== 0; }, m0.s0, { polling: 50, timeout: 30000 }).catch(() => {});
+          await stickXr(page, 'left', 0, 0.8);
+          const ended = await page.waitForFunction((t) => window.__drone.ex.res !== 0 || window.__drone.sim.t > t + 40, m0.t, { polling: 100, timeout: 90000 }).then(() => true, () => false);
+          await stickXr(page, 'left', 0, 0);
+          await waitFrames(page, 3);
+          const m = await page.evaluate(() => {
+            const d = window.__drone, e = d.ex, bd = d.exBoardData();
+            return { res: e.res, failWhy: e.failWhy, score: e.score, nded: e.faults.filter((x) => !x.fail).length, faults: e.faults.map((x) => `${x.fail ? '不' : '-' + x.pts} ${x.name}`), instr: d.exInstr(), txId: d.exTxId(), TX: { SEC_END: d.TX.SEC_END, FAIL: d.TX.FAIL }, say: e.say, best: e.best, bdBest: bd.best, bdSec: bd.sec, runN: e.run.n, recOn: !!(d.rec.on && !d.rec.ended), recCur: !!d.rec.cur, armed: e.armed, state: d.sim.state, rep: e.sec ? e.sec.rep : -1 };
+          });
+          res.notes.push(`(c) 1P 着陸 (手動): res=${m.res} ${m.failWhy} 区間の減点 ${100 - m.score} 点 [${m.faults.join(' / ')}]「${m.instr.join(' | ')}」掲示板 best=${m.bdBest}`);
+          if (!m0.ok) res.failures.push('(c) 1P 着陸 (手動): exFault が減点を返さない (区間練習の始まりで判定が止まっている?)');
+          if (!ended || (m.res !== 1 && m.res !== 2)) res.failures.push(`(c) 1P 着陸 (手動): 着陸して止めても区間の結果が出ない (res=${m.res} state=${m.state} armed=${m.armed})`);
+          else {
+            if (m.res === 1 && (m.txId !== m.TX.SEC_END || m.say !== '区間練習を終わります')) res.failures.push(`(c) 1P 着陸 (手動): 終わりの発言・字幕が区間練習のものでない (「${m.say}」 txId=${m.txId})`);
+            if (!(100 - m.score >= 5) || !(m.nded >= 1) || !m.instr[1].includes(`区間の減点 ${100 - m.score} 点（${m.nded} 件）`)) res.failures.push(`(c) 1P 着陸 (手動): 区間の減点の表示が違う「${m.instr.join(' | ')}」(${100 - m.score} 点 ${m.nded} 件)`);
+            if (m.res === 1 && /試験終了|合格/.test(m.instr.join(''))) res.failures.push(`(c) 1P 着陸 (手動): 区間練習で合否・試験終了を出した「${m.instr.join(' | ')}」`);
+          }
+          if (m.res === 0) await page.evaluate(() => window.__drone.exResetDrone());   // 終わらなかった時も、次の科目へ進めるように止める
+          if (m.best !== -1 || m.bdBest !== -1 || m.bdSec !== '着陸' || m.runN !== 0 || m.recOn || m.recCur) res.failures.push(`(c) 1P 着陸 (手動): 記録・ベスト・通しに残る扱い (ex.best=${m.best} 掲示板 best=${m.bdBest} 区間「${m.bdSec}」 通し ${m.runN} rec.on=${m.recOn} rec.cur=${m.recCur})`);
+        } else await page.evaluate(() => window.__drone.exResetDrone());   // (試験のための近道: 着陸・停止の状態にする。本来は降ろしてモーターを止める)
+        const nx = await page.evaluate(() => { const d = window.__drone, ok = d.exSecCycle(); return { ok, k: d.ex.sec ? d.ex.sec.k : null, notice: d.ex.notice }; });
+        const wantK = k + 1 < SEC_EXPECT[id].length ? k + 1 : null;
+        if (!nx.ok || nx.k !== wantK) res.failures.push(`${tag}: 次の区間へ切り替わらない (exSecCycle=${nx.ok} 区間 ${nx.k} 期待 ${wantK}「${nx.notice}」)`);
+      }
+    }
+    // (d) 区間を選んだまま Y 短押し = 次の科目 (暗転して全体に戻る)。区間練習の間に何も保存されていない
+    const yc = await page.evaluate(() => { const d = window.__drone; d.exSecCycle(); return { k: d.ex.sec ? d.ex.sec.k : null, item: d.ex.item }; });
+    await pressBtn(page, 'left', 'y-button');
+    const ys = await page.waitForFunction((i) => window.__drone.ex.item !== i && window.__drone.fade.phase === 0, yc.item, { polling: 50, timeout: 20000 }).then(() => true, () => false);
+    const y2 = await secState(page);
+    res.notes.push(`(d) 区間 ${yc.k} を選んだまま Y 短押し → ${y2.id} 区間 ${y2.sec ? y2.sec.name : 'なし (全体)'}`);
+    if (yc.k !== 0 || !ys || y2.item !== (yc.item + 1) % 7 || y2.sec !== null) res.failures.push(`(d) 区間練習の中の Y 短押しで次の科目の全体にならない (区間 ${yc.k} → 科目 ${y2.id} 区間 ${y2.sec ? y2.sec.name : 'なし'})`);
+    const S1 = await secStore(page);
+    const d1 = secDiff(S0, S1, ['att', 'trk', 'nPut', 'memA', 'memT', 'rows', 'last', 'lastDemo', 'err', 'aborted', 'best']);
+    res.notes.push(`(d) 保存 (区間練習の前 → 後): 要約 ${S0.att}→${S1.att} 軌跡 ${S0.trk}→${S1.trk} 書き込み ${S0.nPut}→${S1.nPut} ベスト ${S1.best} / rec.err ${S0.err}→${S1.err}`);
+    if (d1.length) res.failures.push(`(d) 区間練習で保存・記録が変わった: ${d1.join(' / ')}${S1.err !== S0.err ? ' (' + S1.errLast + ')' : ''}`);
+    Object.assign(res.metrics, { secSkipped: skipped, secBaseScore: base.score, secIdbAttempts: S1.att });
+
+    // (e) 全体の試験に戻す: 最初と同じ乱数種の 1P のお手本が同じ結果 (区間練習が試験を変えていない)
+    await page.evaluate(([n, a0]) => { const d = window.__drone; if (d.sim.mode !== 1) d.exDemoStop(); d.exSetItem(n); d.ex.attempt = a0; }, [EX_P, it.a0]);
+    if (left() < baseWall * 1.3 + 10) { res.notes.push(`⚠ (e) 時間の上限が近いので最後の全体のお手本を省略 (残り ${round(left(), 0)}s)`); return; }
+    const fin = await secFullDemo(page);
+    const S2 = await secStore(page);
+    res.notes.push(`(e) 最後の全体の 1P お手本: res=${fin.res} ${fin.score} 点 [${fin.faults.join(' / ')}] 手順 ${fin.w.steps.join('→')} / 発言 ${fin.log.length} 件 (最初 ${base.log.length} 件)`);
+    if (!fin.done || fin.res !== 3) res.failures.push(`(e) 最後の全体のお手本が終わらない (res=${fin.res} ${fin.failWhy})`);
+    else {
+      if (fin.score !== base.score || fin.faults.join('|') !== base.faults.join('|')) res.failures.push(`(e) 同じ乱数種の全体のお手本の結果が最初と違う: ${base.score} 点 [${base.faults.join(' / ')}] → ${fin.score} 点 [${fin.faults.join(' / ')}]`);
+      if (fin.log.join('|') !== base.log.join('|')) res.failures.push(`(e) 同じ乱数種の全体のお手本の発言が最初と違う: ${base.log.join(' / ')} → ${fin.log.join(' / ')}`);
+      if (fin.log.some((t) => /区間/.test(t))) res.failures.push(`(e) 全体の試験に区間練習の発言が出た: ${fin.log.join(' / ')}`);
+      if (fin.w.steps.join('→') !== base.w.steps.join('→')) res.failures.push(`(e) 全体のお手本の手順が最初と違う: ${base.w.steps.join('→')} → ${fin.w.steps.join('→')}`);
+    }
+    if (fin.w.nan) res.failures.push(`(e) 全体のお手本で位置が NaN (${fin.w.nan} フレーム)`);
+    if (fin.judgeErr) res.failures.push(`(e) 判定の例外 (ex.judgeErr=${fin.judgeErr}): ${fin.judgeLast}`);
+    if (S2.lastDemo === S1.lastDemo) res.failures.push('(e) 全体のお手本の記録 (rec.lastDemo) が作られない (区間練習の後に試験の記録が止まった?)');
+    const d2 = secDiff(S0, S2, ['att', 'trk', 'nPut', 'rows', 'last', 'err', 'best']);
+    if (d2.length) res.failures.push(`(e) 保存・記録が最初と変わった: ${d2.join(' / ')}${S2.err !== S0.err ? ' (' + S2.errLast + ')' : ''}`);
   });
 }
 
@@ -1948,4 +2225,5 @@ export const SCENARIOS = {
   gamepad,
   recio,
   pace,
+  section,
 };
