@@ -210,12 +210,15 @@ function modeScenario(mode) {
       const data = await page.evaluate(() => { const p = window.__qaPerf; p.on = false; return { times: p.times.slice(), sync: p.sync.slice(), intervals: p.intervals.slice(), calls: p.calls.slice(), tris: p.tris.slice() }; });
       await loopCheck(page, res, '計測中');
       const r = await page.evaluate(() => { const i = window.__drone.renderer.info; return { geometries: i.memory.geometries, textures: i.memory.textures, programs: i.programs ? i.programs.length : null, heap: performance.memory ? performance.memory.usedJSHeapSize : null, world: window.__drone.world.id, vr: !!window.__drone.world.vr && !window.__drone.world.mrx }; });
+      // 比較用のヒープは GC 後の値 (performance.memory はその時の GC 状況で数MB揺れ、版どうしの比較で誤って「悪化」になる)
+      let gcHeap = null;
+      try { const cdp = await page.context().newCDPSession(page); await cdp.send('HeapProfiler.enable').catch(() => {}); await cdp.send('HeapProfiler.collectGarbage'); await cdp.send('HeapProfiler.collectGarbage'); gcHeap = (await cdp.send('Runtime.getHeapUsage')).usedSize; await cdp.detach().catch(() => {}); } catch (e) { res.notes.push('GC 後のヒープを取れなかった: ' + e.message); }
       Object.assign(res.metrics, {
         frames: data.times.length, fps: round(data.times.length / wall, 1),
         frameMsMedian: round(median(data.times)), frameMsP95: round(pct(data.times, 95)), frameMsMean: round(mean(data.times)),
         syncMsMedian: round(median(data.sync)), syncMsP95: round(pct(data.sync, 95)), intervalMsMedian: round(median(data.intervals)),
         drawCalls: median(data.calls), triangles: median(data.tris), geometries: r.geometries, textures: r.textures, programs: r.programs,
-        heapMB: r.heap == null ? null : round(r.heap / 1048576, 1), heapGrowthMB: r.heap == null || mem0 == null ? null : round((r.heap - mem0) / 1048576, 1),
+        heapMB: gcHeap != null ? round(gcHeap / 1048576, 1) : r.heap == null ? null : round(r.heap / 1048576, 1), heapRawMB: r.heap == null ? null : round(r.heap / 1048576, 1), heapGrowthMB: r.heap == null || mem0 == null ? null : round((r.heap - mem0) / 1048576, 1),
       });
       if (data.times.length < ctx.minFrames) res.failures.push(`計測できたフレームが少ない: ${data.times.length} (最低 ${ctx.minFrames})`);
       if (data.times.length < ctx.frames) res.notes.push(`計測は ${wall.toFixed(0)}s で打ち切り: ${data.times.length}/${ctx.frames} フレーム`);
