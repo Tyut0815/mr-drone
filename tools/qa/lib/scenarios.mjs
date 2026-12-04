@@ -2051,7 +2051,8 @@ function secJudgeAgain(res, tag, how, R) {
     if (a.state !== 2 || a.si < s.s0 - 1 || a.si > s.s0 || Math.hypot(a.lx - s.x, a.lz - s.z) > 0.5 || Math.abs(a.h - s.y) > 0.5) res.failures.push(`${tag}: もう一度で区間の始まり (空中) に置かれない (state=${a.state} 手順 ${a.si} (期待 ${s.s0 - 1}) 位置 ${round(a.lx, 2)},${round(a.lz, 2)} 高度 ${round(a.h, 2)} 期待 ${s.x},${s.z} ${s.y})`);
     if (a.si === s.s0 - 1 && (!(a.gap > 0) || a.instr[1] !== '指示をお待ちください（その場で止まったまま）')) res.failures.push(`${tag}: もう一度の後、最初の指示を待つ表示でない (gap=${a.gap}「${a.instr.join(' | ')}」)`);
   } else if (a.state !== 0 || a.si !== 0) res.failures.push(`${tag}: 離陸の区間のもう一度が地上の待機でない (state=${a.state} 手順 ${a.si})`);
-  if (s.k < s.n - 1 ? a.nSteps !== s.s1 : a.lastK !== 'land') res.failures.push(`${tag}: もう一度の後の手順の数 ${a.nSteps} (区間の終わり ${s.s1} 最後 ${a.lastK})`);
+  // 最後の区間は切り捨てない (s1 = 手順の数)。2X は緊急事態が起きるまで手順の最後が goto (緊急事態で emg→goto→land に差し替わる) なので、最後の手順の種類では見ない
+  if (a.nSteps !== s.s1) res.failures.push(`${tag}: もう一度の後の手順の数 ${a.nSteps} (区間の終わり ${s.s1} 最後 ${a.lastK})`);
   if (a.notice !== 'もう一度：' + s.name) res.failures.push(`${tag}: もう一度の知らせ「${a.notice}」(期待「もう一度：${s.name}」)`);
 }
 async function section(ctx) {

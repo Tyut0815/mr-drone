@@ -4315,7 +4315,7 @@ function exSecApply() {
 /** 区間練習を始める (空中の区間): 機体を区間の始まりに置き (始動済み・静止)、直前の手順を終えた所から試験員が EXJ_GAP 後に区間の最初の指示を出す。待つ間に動くと試験と同じく減点。 */
 function exSecLaunch() {
   const s = ex.sec; if (!s || !s.air || cf.on || !world.ex) return false;
-  pos.set(ex.ox + s.x, sim.groundY + s.y, ex.oz + s.z); vel.set(0, 0, 0); sim.state = ST_FLYING; sim.spool = 1; sim.yaw = s.yaw; sim.pitch = sim.roll = sim.yawRate = 0; buildQuat(quat, sim.yaw, 0, 0);
+  pos.set(ex.ox + s.x, sim.groundY + s.y, ex.oz + s.z); vel.set(0, 0, 0); sim.state = ST_FLYING; sim.spool = 1; sim.rpm.fill(C.RPM_HOVER); sim.yaw = s.yaw; sim.pitch = sim.roll = sim.yawRate = 0; buildQuat(quat, sim.yaw, 0, 0);
   sim.thrust = sim.thrustCmd = C.G; sim.holdXZ = sim.holdY = false; pidPx.reset(); pidPz.reset(); pidPy.reset(); pidVx.reset(); pidVz.reset(); pidVy.reset();
   ex.armed = true; ex.armT = sim.t; ex.touchT = -1; ex.offT = 0; ex.landOK = false; ex.armGap = -1; ex.hint = '';
   ex.wEst.set(0, 0, 0); ex.wDot.set(0, 0, 0); ex.wFf.set(0, 0, 0); exDvx = exDvz = exDyc = 0; ex.pvx = ex.pvz = ex.pyr = 0; ex.axs = ex.azs = ex.yas = 0;
@@ -4716,7 +4716,7 @@ function exDemoToggle() {
   if (sim.mode === MODE_AUTO) { exDemoStop(); return; }
   sim.mode = MODE_AUTO; exResetDrone(); exRestart(); ex.armed = true; ex.armT = sim.t;
   exAnnounce('お手本飛行を始めます'); ex.txId = TX.DEMO;
-  if (ex.sec && ex.sec.air) exSecLaunch();                       // 区間練習のお手本: 区間の始まりから
+  if (ex.sec) { if (ex.sec.air) exSecLaunch(); else ex.sec.rep++; }   // 区間練習のお手本: 区間の始まりから (回数は B・もう一度と同じく数える)
 }
 function exDemoStop() {
   if (sim.mode !== MODE_AUTO) return;
@@ -4786,7 +4786,7 @@ function exRestartHold() {
   ex.run.g = ex.run.n = ex.run.ded = 0; ex.run.fail = false;
   exResetDrone(); exRestart(); exBeep(520, 0.1, 0.12);
   if (world.cam === 1) vrRigResnap();                           // 歩いて離れていても受験者の位置へ戻す (向きはそのまま)
-  if (ex.sec) { exSecGo(); exNotice('もう一度：' + ex.sec.name); } else exNotice('やり直し');   // 区間練習: 同じ区間をすぐに (始動済み。空中の区間はその場へ置く)
+  if (ex.sec && fade.phase === 0) { exSecGo(); exNotice('もう一度：' + ex.sec.name); } else exNotice('やり直し');   // 区間練習: 同じ区間をすぐに (始動済み。空中の区間はその場へ置く)。暗転中 (科目の切替など) は始動しない: 空中に置くと暗転の後の exSetItem が着陸中でないため切替を捨てる
   void mode;
 }
 /** 左Y: 短押し = 科目の切替。EX_HOLD_S 秒長押し = フリー練習は位置安定 ON/OFF・判定のある科目は区間練習の切替 (exYLong)。入った時に押されたままのボタンは、いったん離すまで無視する。 */
@@ -4887,7 +4887,7 @@ function exInstr() {
   if (ex.res === 1) return [EX_TXT[TX.DONE], ex.score + ' 点'];
   if (ex.free) return [EX_TXT[TX.FREE], ex.judgeOff ? '判定を中止しました（やり直しで再開）' : 'Y長押し=位置安定 ON/OFF　A=風（' + EX_WIND_NAME[ex.wind] + '）'];
   if (!S) return ['', ''];
-  if (S.k === 'idle' && ex.sec && !ex.armed && sim.mode !== MODE_AUTO) return ['区間練習：' + ex.sec.name, 'B=開始　Y長押し=次の区間　Y=科目　A=お手本　風: ' + EX_WIND_NAME[ex.wind]];
+  if (S.k === 'idle' && ex.sec && !ex.armed && sim.mode !== MODE_AUTO) return ['区間練習：' + ex.sec.name, 'B=開始　Y長押し=' + (ex.sec.k + 1 < ex.sec.n ? '次の区間' : '全体') + '　Y=科目　A=お手本　風: ' + EX_WIND_NAME[ex.wind]];
   if (S.k === 'idle') return ex.armed ? ['指示をお待ちください', ex.disp === 1 ? ex.hint : ''] : [sim.mode === MODE_AUTO ? EX_TXT[TX.DEMO] : EX_TXT[TX.ARM], 'Y=科目　A=お手本　左トリガー=本番/補助　風: ' + EX_WIND_NAME[ex.wind]];
   if (ex.sec && ex.sec.air && ex.si === ex.sec.s0 - 1) return [ex.say, '指示をお待ちください（その場で止まったまま）'];   // 区間練習: 始まりの位置で最初の指示を待つ間
   let sub = '';
@@ -4940,7 +4940,7 @@ function exDrawHud() {
     const hadv = recAdvNow(1);                                  // 助言の一番目 (v1.0。計算が終わるまでは出ない)
     if (hadv) { const a = hadv[0]; x.fillStyle = a.kind === 'good' ? '#7dffb0' : '#c9f2d6'; fitText(x, '助言（自動・非公式）　' + a.title, 18, 186, 476, 17, 12, false); if (a.tip) fitText(x, '→ ' + a.tip, 18, 206, 476, 15, 10, false); }
     if (!list.length) { x.fillStyle = '#7dffb0'; x.font = '17px sans-serif'; x.fillText('減点なし', 18, 100); }
-    x.fillStyle = '#ffd479'; const rl = exRunLine(); fitText(x, sec ? '左トリガー長押し=もう一度　Y長押し=次の区間　Y=科目' : (rl ? rl + '　' : '') + 'B=もう一度　Y=科目　机上・口述試験は対象外', 18, 234, 476, 15, 10, true);
+    x.fillStyle = '#ffd479'; const rl = exRunLine(); fitText(x, sec ? '左トリガー長押し=もう一度　Y長押し=' + (sec.k + 1 < sec.n ? '次の区間' : '全体') + '　Y=科目' : (rl ? rl + '　' : '') + 'B=もう一度　Y=科目　机上・口述試験は対象外', 18, 234, 476, 15, 10, true);
     hudTex.needsUpdate = true; return;
   }
   // 高度 (主計器) と速度
@@ -8307,7 +8307,7 @@ function padParseAxes(str) {                                 // '3,-2,0,-1' → 
 const PAD_Q = (() => { try { const q = new URLSearchParams(location.search); return { off: q.get('pad') === '0', axes: padParseAxes(q.get('padaxes')) || PAD_AXES_DEF }; } catch (e) { return { off: false, axes: PAD_AXES_DEF }; } })();
 const pad = { idx: -1, id: '', std: false, prev: [], map: PAD_Q.axes, on: !PAD_Q.off, held: [], bc: [] };   // held: ボタンの押下中として keys に入れたコード (離した時に外す) / bc: ボタン番号 → そのボタンで keys に入れたコード
 const PAD_BTN = [[0, 'KeyM'], [1, 'KeyT'], [2, 'KeyH'], [3, 'KeyY'], [4, 'KeyU'], [5, 'KeyC'], [6, 'KeyG'], [9, 'KeyN'],
-  [8, () => (rb.open || rp.on ? 'Escape' : 'Backspace')], [10, 'KeyJ'], [11, () => (rb.open || rp.on || rp.pending || !world.ex || ex.free ? 'Space' : 'KeyK')], [12, 'ArrowUp'], [13, 'ArrowDown'], [14, 'ArrowLeft'], [15, 'ArrowRight']];   // 標準配置: A/×=自動⇄手動 B/○=離着陸 X/□=HUD Y/△=科目・風 LB=やり直し RB=視点 LT=表示切替 Start=ワールド切替 Back=終了メニュー (再生・記録ボード中は Esc = 閉じる) 左スティック押し込み=J (試験員の指示をもう一度) 右スティック押し込み=Space (試験場の判定のある科目では、再生・記録ボードの外は K = 区間練習の切替) 十字キー=矢印キー (押している間 keys に入る = 再生の送りも同じ) (RT=呼び戻しは軸と同様に毎フレーム)
+  [8, () => (rb.open || rp.on ? 'Escape' : 'Backspace')], [10, 'KeyJ'], [11, () => (rb.open || rp.on || rp.pending || !world.ex || world.mrx || ex.free ? 'Space' : 'KeyK')], [12, 'ArrowUp'], [13, 'ArrowDown'], [14, 'ArrowLeft'], [15, 'ArrowRight']];   // 標準配置: A/×=自動⇄手動 B/○=離着陸 X/□=HUD Y/△=科目・風 LB=やり直し RB=視点 LT=表示切替 Start=ワールド切替 Back=終了メニュー (再生・記録ボード中は Esc = 閉じる) 左スティック押し込み=J (試験員の指示をもう一度) 右スティック押し込み=Space (試験場の判定のある科目では、再生・記録ボードの外は K = 区間練習の切替) 十字キー=矢印キー (押している間 keys に入る = 再生の送りも同じ) (RT=呼び戻しは軸と同様に毎フレーム)
 const PAD_XIT_CLOSE = [1, 8];                                // 終了メニュー中: B / Back = 続ける (閉じる)。終了 (xitEnd) はパッドに割り当てない (誤って終わらせないため。Enter キー / マウスで)
 /** 軸 → [左X, 左Y, 右X, 右Y] (-1..1、Y は上 = +1)。純粋関数: 範囲外の番号・NaN は 0 */
 function padAxes(gp, sp) {
@@ -9618,7 +9618,7 @@ function netTxState(nowMs, avgRpm) {
   a[13] = r3(_th.x); a[14] = r3(_th.y); a[15] = r3(_th.z); a[16] = r3(angleDiff(hyaw, 0));
   a[17] = align.kind; a[18] = align.id; a[19] = Math.round((pos.y - sim.groundY) * 100); a[20] = Math.round(vel.length() * 10); a[21] = align.rev; a[22] = world.mrx ? 0 : world.id;   // MR試験は MR として報告する (実座標・コースの情報なし)
   if (world.mrx) { a.length = 28; a[23] = 32; a[24] = 100; a[25] = 0; a[26] = 0; a[27] = 0; }   // bit 5 = MR試験 (名簿用)。28 要素・a[23] <= 63 は旧版 (v0.8) も受け付け、MR の相手の試験場欄は使わない = 無害
-  else if (world.ex) { a.length = 28; a[23] = ex.item | (ex.hold ? 8 : 0) | (world.cam === 0 ? 16 : 0); a[24] = ex.score; a[25] = exTxId(); a[26] = ex.res; a[27] = Math.min(999, Math.ceil(exRem())); }   // 試験場: 課題 / 位置安定 / FPV、得点、指示の番号、結果、残り時間
+  else if (world.ex) { a.length = 28; a[23] = ex.item | (ex.hold ? 8 : 0) | (world.cam === 0 ? 16 : 0); a[24] = ex.score; a[25] = exTxId(); a[26] = ex.sec && ex.res === 1 ? 0 : ex.res; a[27] = Math.min(999, Math.ceil(exRem())); }   // 試験場: 課題 / 位置安定 / FPV、得点、指示の番号、結果、残り時間 (区間練習の終わりは「合格」と見せない: 結果なし + 指示「区間練習を終わります」)
   else if (world.id === 1) { a.length = 28; a[23] = nat.hold ? 8 : 0; a[24] = 100; a[25] = 0; a[26] = 0; a[27] = 0; }   // 自然: 位置安定 (bit 3) を 28 要素の形で送る。長さ 24〜27 は旧版 (v0.7) が状態ごと捨てるので、旧版も受け付ける 28 要素に載せる (旧版は自然の相手の試験場欄を使わない = 無害)
   else a.length = 23;
   const str = JSON.stringify(a), L = net.list;
