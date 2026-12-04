@@ -1,0 +1,40 @@
+# 自動QA (tools/qa) を GitHub Actions のヘッドレス Chrome で回す。候補ブランチへの push と手動実行のみ (main・Pages には関係しない)
+name: qa
+on:
+  push:
+    branches: ['claude/**', 'v1.*-candidate']
+    paths: ['index.html', 'tools/qa/**', '.github/workflows/qa.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: qa-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: install harness deps
+        working-directory: tools/qa
+        run: npm ci
+      - name: install chrome-headless-shell (ローカルと同じ版)
+        run: |
+          npx -y @puppeteer/browsers@2.6.1 install chrome-headless-shell@131.0.6778.204 --path "$RUNNER_TEMP/chs"
+          echo "QA_CHROME=$RUNNER_TEMP/chs/chrome-headless-shell/linux-131.0.6778.204/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
+          sudo apt-get update -qq && sudo apt-get install -y -qq libnss3 libatk-bridge2.0-0t64 libgbm1 libxkbcommon0 libasound2t64 fonts-noto-cjk >/dev/null
+      - name: run QA
+        run: node tools/qa/run.mjs
+      - name: summary
+        if: always()
+        run: test -f tools/qa/out/report.md && cat tools/qa/out/report.md >> "$GITHUB_STEP_SUMMARY" || echo "report.md がありません" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-out
+          path: tools/qa/out/
+          retention-days: 7
