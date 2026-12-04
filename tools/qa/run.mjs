@@ -92,7 +92,7 @@ try {
       r.seconds = Math.round((Date.now() - t0) / 100) / 10;
       r.order = order.indexOf(t);
       results[t.key][name] = r;
-      console.log(`${r.ok ? 'OK' : 'FAIL'} (${r.seconds}s)${r.ok ? '' : ' - ' + r.failures.join(' / ')}`);
+      console.log(`${r.skipped && r.ok ? 'SKIP' : r.ok ? 'OK' : 'FAIL'} (${r.seconds}s)${r.ok ? (r.skipped ? ' - ' + r.notes.filter((n) => n.startsWith('スキップ')).join(' / ') : '') : ' - ' + r.failures.join(' / ')}`);
     }
   }
 } finally {
@@ -151,8 +151,9 @@ let md = `# mr-drone QA レポート\n\n- 実行: ${new Date().toISOString()}  (
 md += `## 結果\n\n| シナリオ | 現在 | ${opt.ref ? 'ref | ' : ''}失敗内容 |\n|---|---|${opt.ref ? '---|' : ''}---|\n`;
 for (const n of names) {
   const c = cur[n], rf = results.ref[n];
-  md += `| ${n} | ${c.ok ? 'PASS' : '**FAIL**'} (${c.seconds}s) | ${opt.ref ? (rf.ok ? 'PASS' : 'FAIL') + ' | ' : ''}${c.failures.join('<br>') || ''}${opt.ref && !rf.ok ? (c.failures.length ? '<br>' : '') + 'ref: ' + rf.failures.join('<br>ref: ') : ''} |\n`;
+  md += `| ${n} | ${c.skipped && c.ok ? 'SKIP' : c.ok ? 'PASS' : '**FAIL**'} (${c.seconds}s) | ${opt.ref ? (rf.skipped && rf.ok ? 'SKIP' : rf.ok ? 'PASS' : 'FAIL') + ' | ' : ''}${c.failures.join('<br>') || ''}${opt.ref && !rf.ok ? (c.failures.length ? '<br>' : '') + 'ref: ' + rf.failures.join('<br>ref: ') : ''} |\n`;
 }
+md += `\nSKIP = その版に機能が無いので判定しない (新機能のシナリオを旧版の --ref で走らせた時など)。理由は各シナリオのメモ。\n`;
 md += `\n## 性能・描画量${opt.ref ? ' (現在 vs ref)' : ''}\n\n`;
 if (opt.ref) {
   md += `| シナリオ | 指標 | 現在 | ref | 差 |\n|---|---|---|---|---|\n`;

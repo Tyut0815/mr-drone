@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # --ref の比較元 (git archive) に過去のコミットが要る
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -27,8 +29,8 @@ jobs:
           npx -y @puppeteer/browsers@2.6.1 install chrome-headless-shell@131.0.6778.204 --path "$RUNNER_TEMP/chs"
           echo "QA_CHROME=$RUNNER_TEMP/chs/chrome-headless-shell/linux-131.0.6778.204/chrome-headless-shell-linux64/chrome-headless-shell" >> "$GITHUB_ENV"
           sudo apt-get update -qq && sudo apt-get install -y -qq libnss3 libatk-bridge2.0-0t64 libgbm1 libxkbcommon0 libasound2t64 fonts-noto-cjk >/dev/null
-      - name: run QA
-        run: node tools/qa/run.mjs
+      - name: run QA (比較元 v1.6-rc = 2e53c29。新機能のシナリオは比較元では SKIP)
+        run: node tools/qa/run.mjs --ref 2e53c29
       - name: summary
         if: always()
         run: test -f tools/qa/out/report.md && cat tools/qa/out/report.md >> "$GITHUB_STEP_SUMMARY" || echo "report.md がありません" >> "$GITHUB_STEP_SUMMARY"

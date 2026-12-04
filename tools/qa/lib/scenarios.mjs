@@ -1119,6 +1119,478 @@ async function natenter(ctx) {
   return finish(res);
 }
 
+// ---------------------------------------------------------------- v1.7 の新機能 (風「強」・再生パネルのスティック・PCのゲームパッド)
+// 旧版 (--ref) に機能が無ければ、そのシナリオは失敗にせずスキップする (res.skipped。run.mjs は SKIP と表示)。機能の有無は __drone から調べる (なるべく版の番号に頼らない)。
+// 現在の版 (cur) で機能が見つからない時はスキップにせず失敗にする (公開名の変更・機能の削除を見逃さない)
+function skipScenario(ctx, res, why) {
+  res.missing = true;
+  if (ctx.key === 'ref') { res.skipped = true; res.notes.push(`スキップ: ${why}`); }
+  else res.failures.push(`機能が見つからない: ${why} (現在の版では失敗にする)`);
+}
+async function v17Features(page) {
+  return page.evaluate(() => {
+    const d = window.__drone, ver = (document.getElementById('ver') || {}).textContent || '';
+    const m = /v(\d+)\.(\d+)/.exec(ver), num = m ? +m[1] * 100 + +m[2] : 0;
+    return {
+      ver, num,
+      wind3: !!(d && d.C && d.C.EX_WIND && d.C.EX_WIND.length >= 4),
+      pad: !!(d && typeof d.padAxes === 'function' && typeof d.padParseAxes === 'function' && d.pad),
+      gauge: num >= 107,   // rpStickXY / rpPanelDraw は公開されていないので、版の番号 (v1.7 以降) で判断する
+    };
+  });
+}
+async function openWith(ctx, query) {
+  const q = await openPage(ctx, query);
+  await q.page.waitForFunction(() => !!window.__drone, null, { timeout: 30000 });
+  return q;
+}
+/** xr-inject の固定時計を今から使う (XRフレームごとに stepMs ずつ進める)。50ms = アプリの dt の上限 (0.05s) なので、シミュレーションが最も速く進む */
+const qaFixedClock = (page, stepMs) => page.evaluate((s) => { Object.assign(window.__qaClock, { on: true, t: performance.now(), step: s }); }, stepMs);
+async function simWait(page, sec, timeout = 180000) {
+  const t0 = await page.evaluate(() => window.__drone.sim.t);
+  await page.waitForFunction(([a, d]) => window.__drone.sim.t >= a + d, [t0, sec], { polling: 50, timeout });
+}
+const stickXr = (page, hand, x, y) => page.evaluate(([h, a, b]) => window.__xrdev.controllers[h].updateAxes('thumbstick', a, b), [hand, x, y]);
+
+/** 試験場: 1P (ピルエットホバリング) のお手本を最後まで飛ばす。XRフレームごとに 位置の NaN・不合格区画・区間ごとの H からの最大距離・風速 を記録 */
+const EX_P = 4;   // EX_ITEMS[4] = 1P (一等 ピルエットホバリング: 約 45 秒で終わる最短の科目。不合格区画は H から半径 2.5 m と最も狭い)
+async function exDemoRun(page, capSimSec = 150) {
+  await page.evaluate(() => {
+    const d = window.__drone, L = d.EX_COURSES[d.EX_ITEMS[d.ex.item].course];
+    const w = window.__qaDemo = { n: 0, air: 0, nan: 0, nanAt: null, z1: 0, z2: 0, firstZ2: null, maxR: {}, maxAlt: 0, wmax: 0, wsum: 0, steps: [] };
+    window.__qaAfterXrFrame = () => {
+      const p = d.pos; w.n++;
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) { if (!w.nan++) w.nanAt = { t: d.sim.t, k: d.ex.step ? d.ex.step.k : '-' }; return; }
+      w.wsum += d.ex.wspd; if (d.ex.wspd > w.wmax) w.wmax = d.ex.wspd;
+      if (d.sim.state === 0) return;   // 着陸中 (ST_LANDED) は数えない
+      w.air++;
+      const lx = d.cm.x - d.ex.ox, lz = d.cm.z - d.ex.oz, r = Math.hypot(lx, lz), k = d.ex.step ? d.ex.step.k : '-';
+      if (w.maxR[k] === undefined || r > w.maxR[k]) w.maxR[k] = r;
+      if (d.cm.y > w.maxAlt) w.maxAlt = d.cm.y;
+      const z = d.exZoneRaw(L, lx, lz, false);
+      if (z === 2) { if (!w.z2++) w.firstZ2 = { k, lx: +lx.toFixed(2), lz: +lz.toFixed(2), t: +d.ex.t.toFixed(1) }; } else if (z === 1) w.z1++;
+      if (w.steps[w.steps.length - 1] !== k) w.steps.push(k);
+    };
+  });
+  const st = await page.evaluate(() => { const d = window.__drone; d.exDemoToggle(); return { mode: d.sim.mode, demo: d.ex.demo, armed: d.ex.armed, t: d.sim.t }; });
+  if (st.mode !== 0 || !st.demo || !st.armed) throw new Error(`お手本飛行を開始できない (exDemoToggle 後 mode=${st.mode} (0=AUTO) demo=${st.demo} armed=${st.armed})`);
+  const done = await page.waitForFunction(([t0, cap]) => { const d = window.__drone; return (d.ex.res !== 0 && !d.ex.armed && d.sim.state === 0) || d.sim.t > t0 + cap; }, [st.t, capSimSec], { polling: 250, timeout: 240000 }).then(() => true, () => false);
+  const r = await page.evaluate(() => {
+    const d = window.__drone, e = d.ex;
+    window.__qaAfterXrFrame = null;
+    return { w: window.__qaDemo, res: e.res, failWhy: e.failWhy, endT: e.endT, simT: d.sim.t, state: d.sim.state, armed: e.armed, judgeErr: e.judgeErr, judgeLast: e.judgeLast,
+      faults: e.faults.map((f) => `${f.fail ? '不' : '-' + f.pts} ${f.name}${f.why ? '(' + f.why + ')' : ''} @${f.leg} ${f.t}s`) };
+  });
+  r.done = done && r.res !== 0; r.simDur = r.simT - st.t;
+  return r;
+}
+
+// ---------------------------------------------------------------- wind3:exam — 風「強」(4段階目) の URL・切替・試験場のお手本・位置安定のホバリング
+async function wind3exam(ctx) {
+  const res = newResult();
+  return withPage(ctx, res, (c) => openWith(c, 'debug&wind=3'), async ({ page }) => {
+    const f = await v17Features(page);
+    if (!f.wind3) { skipScenario(ctx, res, `風「強」(C.EX_WIND の4段階目) が無い版 (${f.ver})`); return; }
+    // (a) ?wind=3 と定数・exSetWind の範囲 (exWindLv は公開されていないので exSetWind の戻り値で見る)
+    const a = await page.evaluate(() => {
+      const d = window.__drone;
+      const o = { wind: d.ex.wind, sel: document.getElementById('windsel').value, exw: d.C.EX_WIND.map((w) => [w[0], w[1]]), nat: Array.from(d.C.NAT_WIND_MEAN) };
+      o.bad4 = d.exSetWind(4); o.badNeg = d.exSetWind(-1); o.badS = d.exSetWind('x'); o.after = d.ex.wind; o.s3 = d.exSetWind('3'); o.after3 = d.ex.wind;
+      return o;
+    });
+    res.notes.push(`(a) ?wind=3: ex.wind=${a.wind} #windsel=${a.sel} / C.EX_WIND=${JSON.stringify(a.exw)} / C.NAT_WIND_MEAN=${JSON.stringify(a.nat)} / exSetWind(4)=${a.bad4} (-1)=${a.badNeg} ('x')=${a.badS} ('3')=${a.s3}`);
+    if (a.wind !== 3) res.failures.push(`(a) ?wind=3 で開いても ex.wind=${a.wind} (期待 3): URL の風「強」が受け付けられない`);
+    if (a.sel !== '3') res.failures.push(`(a) ?wind=3 で開始画面の風の選択 (#windsel) が "${a.sel}" (期待 "3"・強の option が無い?)`);
+    if (a.exw.length !== 4 || a.exw[3][0] !== 2.0 || a.exw[3][1] !== 1.0) res.failures.push(`(a) C.EX_WIND の4段階目が [2.0, 1.0] ではない: ${JSON.stringify(a.exw)}`);
+    if (JSON.stringify(a.nat) !== JSON.stringify([0, 1, 2.5, 4])) res.failures.push(`(a) C.NAT_WIND_MEAN が [0, 1, 2.5, 4.0] ではない: ${JSON.stringify(a.nat)}`);
+    if (a.bad4 !== false || a.badNeg !== false || a.badS !== false || a.after !== 3) res.failures.push(`(a) exSetWind が範囲外を受け付けた: (4)=${a.bad4} (-1)=${a.badNeg} ('x')=${a.badS} → ex.wind=${a.after} (期待 false/false/false・3 のまま)`);
+    if (a.s3 !== true || a.after3 !== 3) res.failures.push(`(a) exSetWind('3') が受け付けられない (戻り値 ${a.s3}, ex.wind=${a.after3})`);
+    await startViaUi(page, 'exam');
+    await waitReady(page, 2).catch((e) => { throw new Error(`試験場に入れない: ${firstLine(e)}`); });
+    await waitFrames(page, 10);
+    const w1 = await page.evaluate(() => window.__drone.ex.wind);
+    res.metrics.windAfterStart = w1;
+    if (w1 !== 3) res.failures.push(`(a) 開始後に ex.wind=${w1} (期待 3): セッション開始で風「強」が戻された`);
+
+    // (b) exCycleWind: 3 → 0 → 1 → 2 → 3 (4段階で一周)、選んだ値は保存される
+    const b = await page.evaluate(() => { const d = window.__drone, o = []; d.exSetWind(3, false); for (let i = 0; i < 4; i++) { d.exCycleWind(); o.push(d.ex.wind); } return { o, ls: localStorage.getItem('mrdrone.wind'), sel: document.getElementById('windsel').value }; });
+    res.notes.push(`(b) exCycleWind ×4 (3 から): ${b.o.join(' → ')} / 保存 mrdrone.wind=${b.ls} / #windsel=${b.sel}`);
+    if (JSON.stringify(b.o) !== JSON.stringify([0, 1, 2, 3])) res.failures.push(`(b) exCycleWind の順が違う: 3 から ${b.o.join(' → ')} (期待 0 → 1 → 2 → 3。3 の次は 0 に戻る)`);
+    if (b.ls !== '3') res.failures.push(`(b) exCycleWind で選んだ風が保存されない (mrdrone.wind=${b.ls}, 期待 "3")`);
+
+    // (c) 風「強」で 1P のお手本を最後まで: 不合格区画に出ない・NaN なし・ホバリング中は H の円 (半径 1 m) の中
+    await page.evaluate((n) => window.__drone.exSetItem(n), EX_P);
+    const it = await page.evaluate(() => ({ id: window.__drone.EX_ITEMS[window.__drone.ex.item].id, wind: window.__drone.ex.wind }));
+    if (it.id !== '1P') throw new Error(`科目を 1P にできない (exSetItem(${EX_P}) 後 ${it.id})`);
+    await qaFixedClock(page, 50);
+    const r = await exDemoRun(page);
+    const W = r.w, mr = (k) => (W.maxR[k] == null ? null : round(W.maxR[k], 3));
+    Object.assign(res.metrics, { demoDone: r.done, demoRes: r.res, demoSimSec: round(r.simDur, 1), demoHoverMaxR: mr('hover'), demoPirMaxR: mr('pir'), demoLandMaxR: mr('land'), demoMaxAlt: round(W.maxAlt, 2), demoZone1Frames: W.z1, demoZone2Frames: W.z2, demoWindMax: round(W.wmax, 2), demoWindMean: round(W.wsum / Math.max(1, W.n - W.nan), 2), demoFaults: r.faults.length });
+    res.notes.push(`(c) お手本 1P・風 強: 結果 res=${r.res} (3=お手本) ${r.failWhy || ''} / sim ${r.simDur.toFixed(1)}s (試行 ${round(r.endT, 1)}s) / 区間 ${W.steps.join('→')} / H からの最大距離 [m] ${Object.entries(W.maxR).map(([k, v]) => `${k}=${v.toFixed(2)}`).join(' ')} / 最高 ${W.maxAlt.toFixed(2)}m / 減点区画 ${W.z1}・不合格区画 ${W.z2} フレーム (飛行中 ${W.air}/${W.n}) / 風速 最大 ${W.wmax.toFixed(2)} 平均 ${res.metrics.demoWindMean} m/s`);
+    res.notes.push(`(c) 許容 (調整用): ホバリング区間の H からの距離 ≤ 1.0 m (H の円) / 不合格区画 (半径 2.5 m の外) 0 フレーム / 最大風速 ≥ 1.5 m/s (強 = 平均 2.0 ± 1.0)`);
+    if (r.faults.length) res.notes.push(`(c) ⚠ お手本に減点 ${r.faults.length}件 (判定はしない): ${r.faults.slice(0, 6).join(' / ')}`);
+    if (!r.done) res.failures.push(`(c) お手本 (1P・風 強) が sim ${r.simDur.toFixed(0)} 秒で終わらない (res=${r.res} state=${r.state} armed=${r.armed} 区間 ${W.steps.join('→')})`);
+    else if (r.res !== 3) res.failures.push(`(c) お手本の結果が「お手本」(res=3) ではない: res=${r.res} ${r.failWhy} (2=不合格: 強風でお手本が不合格になった)`);
+    if (W.nan) res.failures.push(`(c) 位置が NaN になった (${W.nan} フレーム。最初 sim.t=${W.nanAt.t.toFixed(2)}s 区間 ${W.nanAt.k})`);
+    if (W.z2) res.failures.push(`(c) お手本が不合格区画 (H から 2.5 m の外) に出た: ${W.z2} フレーム。最初 ${JSON.stringify(W.firstZ2)}`);
+    if (W.maxR.hover == null) res.failures.push(`(c) ホバリング区間 (step.k=hover) を通らなかった (区間 ${W.steps.join('→')})`);
+    else if (W.maxR.hover > 1.0) res.failures.push(`(c) 風 強のホバリングで H から ${W.maxR.hover.toFixed(2)} m 流された (許容 1.0 m = H の円)`);
+    if (r.judgeErr) res.failures.push(`(c) 判定の例外 (ex.judgeErr=${r.judgeErr}): ${r.judgeLast}`);
+    if (!(W.wmax >= 1.5)) res.failures.push(`(c) 風速の最大が ${W.wmax.toFixed(2)} m/s: 風「強」(平均 2.0 m/s) が効いていない`);
+
+    // (c2) フリー練習 (位置安定 ON) を手動で浮上 → 2 m で手を離して 8 秒ホバリング: H 付近に留まる
+    await page.evaluate((n) => { const d = window.__drone; d.exDemoStop(); d.exSetItem(n); }, 6);
+    const fr = await page.evaluate(() => ({ free: window.__drone.ex.free, hold: window.__drone.ex.hold, mode: window.__drone.sim.mode }));
+    if (!fr.free || !fr.hold || fr.mode !== 1) throw new Error(`フリー練習 (位置安定 ON・手動) にできない: free=${fr.free} hold=${fr.hold} mode=${fr.mode}`);
+    await pressBtn(page, 'right', 'b-button');
+    const armed = await page.waitForFunction(() => window.__drone.ex.armed && window.__drone.sim.spool >= 0.95, null, { polling: 50, timeout: 60000 }).then(() => true, () => false);
+    if (!armed) throw new Error('フリー練習: B でモーターが始動しない (ex.armed / sim.spool)');
+    await stickXr(page, 'left', 0, -1);
+    const up = await page.waitForFunction(() => { const d = window.__drone; return d.sim.state === 2 && d.pos.y - d.sim.groundY >= 2.0; }, null, { polling: 50, timeout: 90000 }).then(() => true, () => false);
+    await stickXr(page, 'left', 0, 0);
+    if (!up) throw new Error('フリー練習: 左スティック上で 2 m まで浮上しない');
+    await simWait(page, 1.5);
+    await page.evaluate(() => {
+      const d = window.__drone, h = window.__qaHov = { ax: d.pos.x, az: d.pos.z, ay: d.pos.y, max: 0, dyMax: 0, n: 0, nan: 0, wsum: 0 };
+      window.__qaAfterXrFrame = () => { const p = d.pos; if (!Number.isFinite(p.x + p.y + p.z)) { h.nan++; return; } h.n++; const r = Math.hypot(p.x - h.ax, p.z - h.az); if (r > h.max) h.max = r; const dy = Math.abs(p.y - h.ay); if (dy > h.dyMax) h.dyMax = dy; h.wsum += d.ex.wspd; };
+    });
+    await simWait(page, 8);
+    const h = await page.evaluate(() => { window.__qaAfterXrFrame = null; return { ...window.__qaHov, state: window.__drone.sim.state }; });
+    Object.assign(res.metrics, { freeHoverMaxM: round(h.max, 3), freeHoverDyMaxM: round(h.dyMax, 3), freeHoverWindMean: round(h.wsum / Math.max(1, h.n), 2) });
+    res.notes.push(`(c2) フリー練習・位置安定 ON・風 強で 8 秒ホバリング (高さ ${h.ay.toFixed(2)} m): 水平のずれ 最大 ${h.max.toFixed(3)} m / 高さのずれ 最大 ${h.dyMax.toFixed(3)} m / 風速 平均 ${res.metrics.freeHoverWindMean} m/s (許容: 水平 ≤ 1.0 m・高さ ≤ 0.5 m)`);
+    if (h.nan) res.failures.push(`(c2) フリー練習のホバリングで位置が NaN (${h.nan} フレーム)`);
+    if (h.state !== 2) res.failures.push(`(c2) ホバリング中に飛行状態でなくなった (state=${h.state})`);
+    if (h.max > 1.0) res.failures.push(`(c2) 位置安定 ON・風 強の 8 秒ホバリングで水平に ${h.max.toFixed(2)} m 流された (許容 1.0 m)`);
+    if (h.dyMax > 0.5) res.failures.push(`(c2) 位置安定 ON・風 強の 8 秒ホバリングで高さが ${h.dyMax.toFixed(2)} m ずれた (許容 0.5 m)`);
+  });
+}
+
+// ---------------------------------------------------------------- wind3:nature — 自然の風「強」: 位置安定 ON で 3 m と 70 m のホバリングの流され方、natCycleWind の一周
+async function wind3nature(ctx) {
+  const res = newResult();
+  const LOW_MAX = 1.5, HIGH_MAX = 10;   // 許容 [m] (保守的。実測は note に出すので、それを見て詰める)
+  return withPage(ctx, res, (c) => openWith(c, 'debug&wind=3'), async ({ page }) => {
+    const f = await v17Features(page);
+    if (!f.wind3) { skipScenario(ctx, res, `風「強」(C.EX_WIND の4段階目) が無い版 (${f.ver})`); return; }
+    await page.evaluate(() => { try { window.__drone.natSetSeed(12345); } catch (e) { /* ignore */ } });
+    await startViaUi(page, 'nature');
+    await waitReady(page, 1).catch((e) => { throw new Error(`自然に入れない: ${firstLine(e)}`); });
+    const s0 = await page.evaluate(() => { const d = window.__drone; return { wind: d.ex.wind, hold: d.nat.hold, mean: d.C.NAT_WIND_MEAN[d.ex.wind] }; });
+    res.notes.push(`自然 開始: ex.wind=${s0.wind} (地上の平均 ${s0.mean} m/s) 位置安定=${s0.hold}`);
+    if (s0.wind !== 3) res.failures.push(`?wind=3 で自然に入っても ex.wind=${s0.wind} (期待 3)`);
+    if (!s0.hold) res.failures.push('自然に入っても位置安定 (nat.hold) が ON でない');
+    await qaFixedClock(page, 50);
+    await page.evaluate(() => {
+      const d = window.__drone, W = window.__qaNat = { nan: 0, seg: null, segs: {} };
+      window.__qaNatSeg = (name) => { const p = d.pos; W.seg = W.segs[name] = { ax: p.x, az: p.z, agl0: p.y - d.sim.groundY, max: 0, last: 0, n: 0, wsum: 0, wmax: 0, aglMin: 1e9, aglMax: -1e9, stateBad: 0 }; };
+      window.__qaAfterXrFrame = () => {
+        const p = d.pos; if (!Number.isFinite(p.x + p.y + p.z)) { W.nan++; return; }
+        const s = W.seg; if (!s) return;
+        const r = Math.hypot(p.x - s.ax, p.z - s.az), agl = p.y - d.sim.groundY;
+        s.n++; s.last = r; if (r > s.max) s.max = r; s.wsum += d.nat.wspd; if (d.nat.wspd > s.wmax) s.wmax = d.nat.wspd;
+        if (agl < s.aglMin) s.aglMin = agl; if (agl > s.aglMax) s.aglMax = agl; if (d.sim.state !== 2) s.stateBad++;
+      };
+    });
+    // 離陸 (B) → 飛行状態 → 手動 (A)。スティックは中立 = 位置安定でその場に留まる
+    await pressBtn(page, 'right', 'b-button');
+    const flying = await page.waitForFunction(() => window.__drone.sim.state === 2, null, { polling: 100, timeout: 120000 }).then(() => true, () => false);
+    if (!flying) throw new Error('B で離陸して飛行状態 (ST_FLYING) にならない');
+    if (await page.evaluate(() => window.__drone.sim.mode) !== 1) await pressBtn(page, 'right', 'a-button');
+    const m = await page.evaluate(() => window.__drone.sim.mode);
+    if (m !== 1) throw new Error(`A で手動にならない (mode=${m})`);
+    await simWait(page, 2);
+    // 低い所 (離陸高度 約 3 m) で 5 秒
+    await page.evaluate(() => window.__qaNatSeg('low'));
+    await simWait(page, 5);
+    // 70 m まで上昇 (モード2: 左スティック上)
+    await page.evaluate(() => window.__qaNatSeg('climb'));
+    await stickXr(page, 'left', 0, -1);
+    const t0 = await page.evaluate(() => window.__drone.sim.t);
+    const reached = await page.waitForFunction((t) => { const d = window.__drone; return d.pos.y - d.sim.groundY >= 70 || d.sim.t > t + 45; }, t0, { polling: 50, timeout: 240000 }).then(() => page.evaluate(() => window.__drone.pos.y - window.__drone.sim.groundY >= 70), () => false);
+    await stickXr(page, 'left', 0, 0);
+    if (!reached) res.failures.push('左スティック上で 70 m まで上昇できない (sim 45 秒)');
+    await simWait(page, 2.5);
+    // 高い所 (約 70 m) で 6 秒
+    await page.evaluate(() => window.__qaNatSeg('high'));
+    await simWait(page, 6);
+    const R = await page.evaluate(() => { window.__qaAfterXrFrame = null; const d = window.__drone; return { W: window.__qaNat, state: d.sim.state, mode: d.sim.mode, hold: d.nat.hold }; });
+    const L = R.W.segs.low, C2 = R.W.segs.climb, H = R.W.segs.high, wm = (s) => (s && s.n ? s.wsum / s.n : 0);
+    Object.assign(res.metrics, {
+      lowAgl: round(L.agl0, 2), lowMaxM: round(L.max, 3), lowLastM: round(L.last, 3), lowWindMean: round(wm(L), 2), lowWindMax: round(L.wmax, 2),
+      climbMaxM: round(C2.max, 3), highAgl: round(H.agl0, 2), highMaxM: round(H.max, 3), highLastM: round(H.last, 3), highWindMean: round(wm(H), 2), highWindMax: round(H.wmax, 2),
+    });
+    res.notes.push(`低 (地上高 ${L.agl0.toFixed(2)} m・5 秒): 水平のずれ 最大 ${L.max.toFixed(3)} m 最後 ${L.last.toFixed(3)} m / 風速 平均 ${wm(L).toFixed(2)} 最大 ${L.wmax.toFixed(2)} m/s (許容 ${LOW_MAX} m)`);
+    res.notes.push(`上昇中 (3 → 70 m): 上昇開始点からの水平のずれ 最大 ${C2.max.toFixed(2)} m (判定なし)`);
+    res.notes.push(`高 (地上高 ${H.agl0.toFixed(1)} m・6 秒): 水平のずれ 最大 ${H.max.toFixed(3)} m 最後 ${H.last.toFixed(3)} m / 風速 平均 ${wm(H).toFixed(2)} 最大 ${H.wmax.toFixed(2)} m/s (許容 ${HIGH_MAX} m)`);
+    if (R.W.nan) res.failures.push(`位置が NaN になった (${R.W.nan} フレーム)`);
+    if (L.stateBad || H.stateBad) res.failures.push(`ホバリング中に飛行状態でなくなった (低 ${L.stateBad} / 高 ${H.stateBad} フレーム)`);
+    if (L.agl0 < 1.0 || L.agl0 > 8) res.failures.push(`低いホバリングの地上高が ${L.agl0.toFixed(2)} m (離陸高度 約 3 m のはず。離陸直後の自動飛行で上下した?)`);
+    if (L.max > LOW_MAX) res.failures.push(`位置安定 ON・風 強・地上高 ${L.agl0.toFixed(1)} m の 5 秒で水平に ${L.max.toFixed(2)} m 流された (許容 ${LOW_MAX} m)`);
+    if (H.n && H.max > HIGH_MAX) res.failures.push(`位置安定 ON・風 強・地上高 ${H.agl0.toFixed(0)} m の 6 秒で水平に ${H.max.toFixed(2)} m 流された (許容 ${HIGH_MAX} m)`);
+    if (!(wm(L) > 1.0)) res.failures.push(`地上高 ${L.agl0.toFixed(1)} m の風速の平均が ${wm(L).toFixed(2)} m/s: 自然の風「強」(平均 4.0 m/s) が効いていない`);
+    if (reached && !(wm(H) > 1.2 * wm(L))) res.failures.push(`70 m の風速 (平均 ${wm(H).toFixed(2)} m/s) が 3 m (${wm(L).toFixed(2)} m/s) の 1.2 倍以下: 高度による風の増し (60 m 以上で ×2) が効いていない`);
+    if (R.mode !== 1 || !R.hold) res.failures.push(`ホバリングの後に手動・位置安定 ON でない (mode=${R.mode} hold=${R.hold})`);
+
+    // (b) natCycleWind: 3 → 0 → 1 → 2 → 3
+    const b = await page.evaluate(() => { const d = window.__drone, o = []; for (let i = 0; i < 4; i++) { d.natCycleWind(); o.push(d.ex.wind); } return { o, ls: localStorage.getItem('mrdrone.wind') }; });
+    res.notes.push(`(b) natCycleWind ×4 (3 から): ${b.o.join(' → ')} / 保存 mrdrone.wind=${b.ls}`);
+    if (JSON.stringify(b.o) !== JSON.stringify([0, 1, 2, 3])) res.failures.push(`(b) natCycleWind の順が違う: 3 から ${b.o.join(' → ')} (期待 0 → 1 → 2 → 3。3 の次は 0 に戻る)`);
+    if (b.ls !== '3') res.failures.push(`(b) natCycleWind で選んだ風が保存されない (mrdrone.wind=${b.ls}, 期待 "3")`);
+  });
+}
+
+// ---------------------------------------------------------------- replay — 試験場の再生: 組み立て・シーク・パネルのスティック表示 (モード1/2)
+// rpStickXY / rpPanelDraw は __drone に公開されていないので、再生パネルのキャンバス (rp.pctx) に描かれた黄色の点 (今のスティックの位置) の位置で確かめる。
+// ゲージ: 左 x=800〜896・右 x=910〜1006、y=146〜242 (幅 96)。中心 (848,194) / (958,194)、半径 r = 96/2 - 6 = 42。点の中心 = 中心 + (x·r, -y·r)
+const RP_GZ = { r: 42, L: [848, 194], R: [958, 194] };
+/** 記録の論理指令 [旋回 lx, 昇降 ly, 左右 rx, 前後 ry] → 期待する点の位置 (モード2: 左=(旋回,昇降) 右=(左右,前後) / モード1: 左=(旋回,前後) 右=(左右,昇降))。null = NaN → 0、範囲外は ±1 */
+function rpStickExpect(v, mode) {
+  const c = (x) => (x == null ? 0 : Math.max(-1, Math.min(1, x))), [lx, ly, rx, ry] = v.map(c);
+  const o = [lx, mode === 1 ? ry : ly, rx, mode === 1 ? ly : ry];
+  return { L: [RP_GZ.L[0] + o[0] * RP_GZ.r, RP_GZ.L[1] - o[1] * RP_GZ.r], R: [RP_GZ.R[0] + o[2] * RP_GZ.r, RP_GZ.R[1] - o[3] * RP_GZ.r] };
+}
+/** ページ内: パネルのキャンバスから黄色 (#ffee66) の点の重心をゲージごとに */
+function rpGaugeDots() {
+  const x = window.__drone.rp.pctx; if (!x) return null;
+  const img = x.getImageData(0, 0, 1024, 360).data;
+  const find = (x0, y0, x1, y1) => { let n = 0, sx = 0, sy = 0; for (let y = y0; y < y1; y++) for (let xx = x0; xx < x1; xx++) { const i = (y * 1024 + xx) * 4; if (img[i] > 200 && img[i + 1] > 200 && img[i + 2] < 160 && img[i + 3] > 128) { n++; sx += xx + 0.5; sy += y + 0.5; } } return n ? { n, x: sx / n, y: sy / n } : { n: 0 }; };
+  let frame = 0; for (let y = 146; y < 242; y += 4) { const i = (y * 1024 + 801) * 4; if (img[i + 3] > 0) frame++; }
+  return { L: find(792, 138, 904, 252), R: find(904, 138, 1016, 252), frame };
+}
+async function replay(ctx) {
+  const res = newResult();
+  return withPage(ctx, res, openApp, async ({ page }) => {
+    const f = await v17Features(page);
+    if (!f.gauge) { skipScenario(ctx, res, `再生パネルのスティック表示 (v1.7) が無い版 (${f.ver})`); return; }
+    await startViaUi(page, 'exam');
+    await waitReady(page, 2).catch((e) => { throw new Error(`試験場に入れない: ${firstLine(e)}`); });
+    await waitFrames(page, 10);
+    // 軌跡を作る: 1P のお手本を最後まで (手動の試行より確実で短い)。固定時計 50ms/フレームで速く進める
+    await page.evaluate((n) => window.__drone.exSetItem(n), EX_P);
+    await qaFixedClock(page, 50);
+    const r = await exDemoRun(page);
+    res.notes.push(`お手本 1P: res=${r.res} sim ${r.simDur.toFixed(1)}s 区間 ${r.w.steps.join('→')}`);
+    if (!r.done) throw new Error(`再生する軌跡を作れない: お手本が終わらない (res=${r.res} state=${r.state})`);
+    // 再生へ: お手本を止めて手動・着陸・停止 → rpStart(直近の試行 / 無ければ直前のお手本)
+    const st = await page.evaluate(() => {
+      const d = window.__drone; d.exDemoStop();
+      const latest = d.rpPickLatest(), src = latest || d.rec.lastDemo;
+      return { latest: !!latest, lastDemo: !!d.rec.lastDemo, n: src ? src.n : 0, can: d.rpCanEnter(), err0: d.rec.err, ok: src ? d.rpStart(src) : false };
+    });
+    res.notes.push(`再生の元: rpPickLatest()=${st.latest ? 'あり' : 'なし (お手本は記録ボードに残らない)'} → ${st.latest ? '直近の試行' : 'rec.lastDemo'} (標本 ${st.n}) / rpCanEnter=${st.can} rpStart=${st.ok}`);
+    if (!st.ok) throw new Error(`rpStart が受け付けない (rpCanEnter=${st.can}, 標本 ${st.n})`);
+    const on = await page.waitForFunction(() => window.__drone.rp.on && !window.__drone.rp.pending, null, { polling: 50, timeout: 30000 }).then(() => true, () => false);
+    const b = await page.evaluate(() => { const rp = window.__drone.rp; return { on: rp.on, pending: rp.pending, err: rp.err, stages: rp.buildStages ? rp.buildStages.map((v) => +v.toFixed(1)) : null, buildMs: rp.buildMs, stageMax: rp.stageMax, dur: rp.dur, panel: !!rp.pctx }; });
+    Object.assign(res.metrics, { rpBuildMs: round(b.buildMs, 1), rpStageMaxMs: round(b.stageMax, 1), rpStages: b.stages ? b.stages.length : null, rpDur: round(b.dur, 1) });
+    res.notes.push(`組み立て: 段 ${b.stages ? b.stages.length : '?'} (各 ms: ${b.stages ? b.stages.join(',') : '-'}) 計 ${round(b.buildMs, 1)}ms / 長さ ${round(b.dur, 1)}s`);
+    if (!on) throw new Error(`再生の組み立て (RP_STAGES) が 30 秒で終わらない (rp.on=${b.on} pending=${b.pending} err=${b.err})`);
+    if (!(b.dur > 1)) res.failures.push(`再生の長さが ${b.dur}s (軌跡が短すぎる)`);
+    // シーク・速さ・一時停止・事象への移動・お手本の幽霊 (どれも rpFrame の例外は rec.err に数えられるので、それも見る)
+    const seq = [['rpSeek(0)', (d) => d.rpSeek(0)], ['rpSeek(長さ/2)', (d) => d.rpSeek(d.rp.dur / 2)], ['rpSpeed(+1)', (d) => d.rpSpeed(1)], ['rpToggle', (d) => d.rpToggle()], ['rpJump(+1)', (d) => d.rpJump(1)], ['rpJump(-1)', (d) => d.rpJump(-1)],
+      ['rpToggleGhost', (d) => d.rpToggleGhost()], ['rpSeek(長さ)', (d) => d.rpSeek(d.rp.dur)], ['rpToggle (末尾から再生)', (d) => d.rpToggle()], ['rpSpeed(-2)', (d) => d.rpSpeed(-2)], ['rpSeek(-5)', (d) => d.rpSeek(-5)], ['rpToggleGhost', (d) => d.rpToggleGhost()]];
+    const log = [];
+    for (const [name, fn] of seq) {
+      const v = await page.evaluate(`(() => { const d = window.__drone; (${fn.toString()})(d); return { t: d.rp.t, on: d.rp.on, playing: d.rp.playing, si: d.rp.si }; })()`);
+      await waitFrames(page, 3);
+      const after = await page.evaluate(() => ({ t: window.__drone.rp.t, on: window.__drone.rp.on, err: window.__drone.rec.err }));
+      log.push(`${name}: t=${v.t.toFixed(2)}→${after.t.toFixed(2)}`);
+      if (!after.on) { res.failures.push(`${name} の後に再生が終わってしまった (rp.on=false)`); break; }
+      if (!Number.isFinite(after.t) || after.t < 0 || after.t > b.dur + 1e-6) res.failures.push(`${name} の後の rp.t=${after.t} が範囲 [0, ${b.dur}] の外`);
+    }
+    res.notes.push(`操作: ${log.join(' / ')}`);
+    if (Math.abs(await page.evaluate(() => { const d = window.__drone; d.rpSeek(d.rp.dur * 0.3); return d.rp.t - d.rp.dur * 0.3; })) > 1e-6) res.failures.push('rpSeek(長さ×0.3) で rp.t がその時刻にならない');
+
+    // パネルのスティック表示: 記録の指令 (S[8..11]) を全標本で書き換え、一時停止して描かせ、黄色の点の位置を期待値と比べる
+    if (!b.panel) res.failures.push('再生パネルのキャンバス (rp.pctx) が無い');
+    else {
+      const TOL = 2.5;
+      const cases = [[2, [0.5, 0.8, -0.3, -0.6], 'モード2'], [1, [0.5, 0.8, -0.3, -0.6], 'モード1'], [1, [null, 3, -5, null], 'モード1・NaN と範囲外'], [2, [null, 3, -5, null], 'モード2・NaN と範囲外']];
+      for (const [mode, v, tag] of cases) {
+        await page.evaluate(([mo, vals]) => {
+          const d = window.__drone, D = d.rp.data, ST = d.C.REC_STRIDE;
+          const el = document.getElementById('stickmode'); if (el.value !== String(mo)) { el.value = String(mo); el.dispatchEvent(new Event('change')); }
+          for (let i = 0; i < D.n; i++) for (let c = 0; c < 4; c++) D.d[i * ST + 8 + c] = vals[c] == null ? NaN : vals[c];
+          if (d.rp.playing) d.rpToggle();
+          d.rpSeek(d.rp.dur / 2);   // rp.nowF = -1 → 次のフレームでパネルを描き直す
+        }, [mode, v]);
+        await waitFrames(page, 4);
+        const g = await page.evaluate(rpGaugeDots);
+        const e = rpStickExpect(v, mode);
+        const fmtP = (p) => (p.n ? `(${p.x.toFixed(1)},${p.y.toFixed(1)}) ${p.n}px` : '点なし');
+        res.notes.push(`スティック ${tag} 指令 [旋回,昇降,左右,前後]=${JSON.stringify(v)}: 左 ${fmtP(g.L)} 期待 (${e.L.map((x) => x.toFixed(1)).join(',')}) / 右 ${fmtP(g.R)} 期待 (${e.R.map((x) => x.toFixed(1)).join(',')})`);
+        for (const [side, p, q] of [['左', g.L, e.L], ['右', g.R, e.R]]) {
+          if (p.n < 40) res.failures.push(`再生パネル (${tag}): ${side}スティックのゲージに今の位置の点 (黄) が見つからない (${p.n}px)`);
+          else if (Math.hypot(p.x - q[0], p.y - q[1]) > TOL) res.failures.push(`再生パネル (${tag}): ${side}スティックの点が (${p.x.toFixed(1)},${p.y.toFixed(1)}) / 期待 (${q[0].toFixed(1)},${q[1].toFixed(1)}) (指令 ${JSON.stringify(v)} → rpStickXY の割り当てが違う)`);
+        }
+        if (!g.frame) res.failures.push(`再生パネル (${tag}): 左ゲージの枠が描かれていない`);
+      }
+      await page.evaluate(() => { const el = document.getElementById('stickmode'); el.value = '2'; el.dispatchEvent(new Event('change')); });
+    }
+    const e1 = await page.evaluate(() => ({ err: window.__drone.rec.err, last: window.__drone.rec.errLast }));
+    if (e1.err > st.err0) res.failures.push(`再生中に例外 (rec.err +${e1.err - st.err0}): ${e1.last}`);
+    // 終了: 物が場面から外れる
+    const x = await page.evaluate(() => { const d = window.__drone; d.rpExit(); return { on: d.rp.on, root: !!d.scene.getObjectByName('rpRoot'), panel: !!d.camera.getObjectByName('rpPanel') || !!d.scene.getObjectByName('rpPanel'), exits: d.rp.exits }; });
+    await waitFrames(page, 3);
+    res.notes.push(`rpExit: rp.on=${x.on} rpRoot=${x.root} rpPanel=${x.panel} exits=${x.exits}`);
+    if (x.on) res.failures.push('rpExit の後も rp.on=true');
+    if (x.root || x.panel) res.failures.push(`rpExit の後も再生の物が残っている (rpRoot=${x.root} rpPanel=${x.panel})`);
+  });
+}
+
+// ---------------------------------------------------------------- gamepad — PC (XR 非提示) のゲームパッド: 偽の navigator.getGamepads で操作
+/** XR を「非対応」に見せて開始画面を PCプレビューの経路にする + 偽のゲームパッド (標準配置 1 台と、無視されるべき 'xr-standard' 1 台)。
+ *  iwer の注入 (xr-inject) との init script の順序は不定なので、xr-inject が window.__xrdev を入れた時点 (installRuntime の後) に isSessionSupported を差し替える。 */
+function installDesktopPads() {
+  const noXr = () => { const xs = navigator.xr; if (!xs) return; try { Object.defineProperty(xs, 'isSessionSupported', { configurable: true, writable: true, value: () => Promise.resolve(false) }); window.__qaNoXr = true; } catch (e) { window.__qaNoXrErr = String(e); } };
+  if (window.__xrdev) noXr();
+  else { let dev; Object.defineProperty(window, '__xrdev', { configurable: true, enumerable: true, get() { return dev; }, set(v) { dev = v; noXr(); } }); }
+  const mk = (index, mapping, id) => ({ id, index, mapping, connected: true, timestamp: 0, axes: [0, 0, 0, 0], buttons: Array.from({ length: 17 }, () => ({ pressed: false, touched: false, value: 0 })), vibrationActuator: null });
+  const P = window.__qaPads = { calls: 0 };
+  P.xr = mk(0, 'xr-standard', 'QA XR controller (xr-standard)'); P.std = mk(1, 'standard', 'QA Fake Pad (STANDARD GAMEPAD)');
+  P.list = [P.xr, P.std];
+  const set = (g, i, v) => { const b = g.buttons[i]; b.pressed = !!v; b.touched = !!v; b.value = v ? 1 : 0; g.timestamp++; };
+  P.btn = (i, v) => set(P.std, i, v); P.xrBtn = (i, v) => set(P.xr, i, v);
+  P.axis = (i, v) => { P.std.axes[i] = v; P.std.timestamp++; }; P.xrAxis = (i, v) => { P.xr.axes[i] = v; };
+  P.event = (type, g) => { const e = new Event(type); Object.defineProperty(e, 'gamepad', { value: g }); window.dispatchEvent(e); };
+  P.unplug = () => { P.std.connected = false; P.list = []; P.event('gamepaddisconnected', P.std); };
+  Object.defineProperty(navigator, 'getGamepads', { configurable: true, writable: true, value: () => { P.calls++; return P.list.slice(); } });
+}
+async function openDesktop(ctx, query) {
+  const q = await newQaPage(ctx.browser, ctx.injectPath, ctx.track);
+  await q.page.addInitScript(installDesktopPads);
+  await q.page.goto(`${ctx.baseUrl}/index.html?${query}`, { waitUntil: 'load' });
+  await q.page.waitForFunction(() => !!document.querySelector('#modeGrid .mode') && !!window.__drone, null, { timeout: 30000 });
+  return q;
+}
+/** デスクトップの描画ループ (window の rAF) を n 回待つ */
+const rafFrames = (page, n) => page.evaluate((k) => new Promise((r) => { let i = 0; const f = () => (++i >= k ? r() : requestAnimationFrame(f)); requestAnimationFrame(f); }), n);
+async function gamepad(ctx) {
+  const res = newResult();
+  // 1) ?padaxes=3,-2,0,-1 の解析と padAxes / padParseAxes (純粋関数)
+  await withPage(ctx, res, (c) => openWith(c, 'debug&padaxes=3,-2,0,-1'), async ({ page }) => {
+    const f = await v17Features(page);
+    if (!f.pad) { skipScenario(ctx, res, `ゲームパッド (padAxes / readGamepad) が無い版 (${f.ver})`); return; }
+    const p = await page.evaluate(() => {
+      const d = window.__drone, P = d.padParseAxes;
+      return {
+        map: d.pad.map, on: d.pad.on,
+        cases: { '0,1,2': P('0,1,2'), 'a,b,c,d': P('a,b,c,d'), '100,0,0,0': P('100,0,0,0'), '': P(''), ' 1 , -0 ,2,3': P(' 1 , -0 ,2,3'), null: P(null) },
+        ax1: d.padAxes({ axes: [0.1, 0.2, 0.3, 0.4] }, d.pad.map),
+        ax2: d.padAxes({ axes: [NaN, 5, -5] }, d.PAD_AXES_DEF),
+        ax3: d.padAxes({ axes: [0.5, -0.5, 0.25, 1] }),
+        ax4: d.padAxes(null),
+      };
+    });
+    res.notes.push(`?padaxes=3,-2,0,-1 → pad.map=${JSON.stringify(p.map)} / padParseAxes: ${Object.entries(p.cases).map(([k, v]) => `"${k}"=${JSON.stringify(v)}`).join(' ')} / padAxes: [0.1,0.2,0.3,0.4]→${JSON.stringify(p.ax1)} [NaN,5,-5]→${JSON.stringify(p.ax2)}`);
+    const want = [{ i: 3, s: 1 }, { i: 2, s: -1 }, { i: 0, s: 1 }, { i: 1, s: -1 }];
+    if (JSON.stringify(p.map) !== JSON.stringify(want)) res.failures.push(`?padaxes=3,-2,0,-1 の解析が違う: pad.map=${JSON.stringify(p.map)} (期待 ${JSON.stringify(want)})`);
+    for (const k of ['0,1,2', 'a,b,c,d', '100,0,0,0', '', 'null']) if (p.cases[k] !== null) res.failures.push(`padParseAxes("${k}") が null でない: ${JSON.stringify(p.cases[k])} (4つの 0〜99 でなければ null = 既定の並び)`);
+    if (JSON.stringify(p.cases[' 1 , -0 ,2,3']) !== JSON.stringify([{ i: 1, s: 1 }, { i: 0, s: -1 }, { i: 2, s: 1 }, { i: 3, s: 1 }])) res.failures.push(`padParseAxes(" 1 , -0 ,2,3") が違う: ${JSON.stringify(p.cases[' 1 , -0 ,2,3'])}`);
+    const near = (a, b) => a.length === b.length && a.every((v, i) => Math.abs(v - b[i]) < 1e-6);
+    // map 3,-2,0,-1: 左X=軸3 / 左Y=-軸2 (Y は上が + なので符号をもう一度反転 → +軸2) / 右X=軸0 / 右Y=-軸1 (→ +軸1)
+    if (!near(p.ax1, [0.4, 0.3, 0.1, 0.2])) res.failures.push(`padAxes(軸 [0.1,0.2,0.3,0.4], 3,-2,0,-1) = ${JSON.stringify(p.ax1)} (期待 [0.4,0.3,0.1,0.2])`);
+    if (!near(p.ax2, [0, -1, -1, 0])) res.failures.push(`padAxes(軸 [NaN,5,-5], 既定) = ${JSON.stringify(p.ax2)} (期待 [0,-1,-1,0]: NaN・無い軸は 0、範囲外は ±1、Y は上が +)`);
+    if (!near(p.ax3, [0.5, 0.5, 0.25, -1])) res.failures.push(`padAxes(軸 [0.5,-0.5,0.25,1], 既定) = ${JSON.stringify(p.ax3)} (期待 [0.5,0.5,0.25,-1])`);
+    if (!near(p.ax4, [0, 0, 0, 0])) res.failures.push(`padAxes(null) = ${JSON.stringify(p.ax4)} (期待 [0,0,0,0])`);
+  });
+  if (res.missing) return finish(res);
+  // 2) PCプレビュー (MR) を偽のゲームパッドで操作
+  await withPage(ctx, res, (c) => openDesktop(c, 'debug'), async ({ page }) => {
+    const pc = await page.evaluate(() => ({ noXr: !!window.__qaNoXr, err: window.__qaNoXrErr || '', watch: !document.querySelector('#modeGrid .mode[data-mode="watch"]').hidden }));
+    if (!pc.noXr || !pc.watch) throw new Error(`PCプレビューの経路に入れない (isSessionSupported の差し替え=${pc.noXr} ${pc.err} / 観戦カードの表示=${pc.watch})`);
+    await page.click('#modeGrid .mode[data-mode="mr"]');
+    await page.waitForSelector('#btn:not([disabled])', { timeout: 10000 });
+    const label = (await page.textContent('#btn')) || '';
+    await page.click('#btn');
+    const started = await page.waitForFunction(() => document.getElementById('start').classList.contains('hidden') && window.__drone.placed, null, { polling: 100, timeout: 20000 }).then(() => true, () => false);
+    if (!started) throw new Error(`PCプレビューを開始できない (ボタン "${label}")`);
+    res.notes.push(`PCプレビュー開始 (ボタン "${label}")`);
+    await rafFrames(page, 10);
+    const st = () => page.evaluate(() => { const d = window.__drone; return { y: d.pos.y, yaw: d.sim.yaw, state: d.sim.state, mode: d.sim.mode, xit: d.xit.open, idx: d.pad.idx, std: d.pad.std, id: d.pad.id, held: d.pad.held.slice(), keys: Array.from(d.keys), lx: d.input.lx, ly: d.input.ly, xr: d.renderer.xr.isPresenting, calls: window.__qaPads.calls }; });
+    const padPress = async (i) => { await page.evaluate((b) => window.__qaPads.btn(b, 1), i); await rafFrames(page, 4); await page.evaluate((b) => window.__qaPads.btn(b, 0), i); await rafFrames(page, 4); };
+    // 接続: 'xr-standard' は無視、標準配置のパッドを使う
+    await page.evaluate(() => { const P = window.__qaPads; P.event('gamepadconnected', P.xr); P.event('gamepadconnected', P.std); });
+    await rafFrames(page, 6);
+    const s0 = await st();
+    res.notes.push(`接続: pad.idx=${s0.idx} std=${s0.std} id="${s0.id}" getGamepads 呼び出し ${s0.calls}回 / state=${s0.state} mode=${s0.mode} XR提示=${s0.xr}`);
+    if (!s0.calls) res.failures.push('readGamepad が navigator.getGamepads を呼ばない (PCプレビュー中にゲームパッドを読んでいない)');
+    if (s0.idx !== 1 || !s0.std) res.failures.push(`標準配置のパッド (index 1) が選ばれない: pad.idx=${s0.idx} std=${s0.std} id="${s0.id}"`);
+    // 'xr-standard' のパッドの B (新しい押下) とスティックは効かない
+    await page.evaluate(() => { const P = window.__qaPads; P.xrBtn(1, 1); P.xrAxis(1, -1); });
+    await rafFrames(page, 8);
+    const s1 = await st();
+    await page.evaluate(() => { const P = window.__qaPads; P.xrBtn(1, 0); P.xrAxis(1, 0); });
+    if (s1.state !== 0 || Math.abs(s1.y - s0.y) > 0.01) res.failures.push(`'xr-standard' のパッドの B / スティックで機体が動いた (state ${s0.state}→${s1.state}, y ${s0.y.toFixed(3)}→${s1.y.toFixed(3)}): XRコントローラーを二重に読んでいる`);
+    // B (button 1) = T: 離陸
+    await padPress(1);
+    const took = await page.waitForFunction(() => window.__drone.sim.state !== 0, null, { polling: 50, timeout: 5000 }).then(() => true, () => false);
+    const s2 = await st();
+    res.notes.push(`B: state ${s1.state} → ${s2.state}`);
+    if (!took) { res.failures.push(`パッドの B (button 1) で離陸しない (state=${s2.state}, keys=${s2.keys.join(',')})`); return; }
+    const fl = await page.waitForFunction(() => window.__drone.sim.state === 2, null, { polling: 100, timeout: 30000 }).then(() => true, () => false);
+    if (!fl) throw new Error('離陸後に飛行状態 (ST_FLYING) にならない');
+    // A (button 0) = M: 自動 → 手動
+    const m0 = (await st()).mode;
+    await padPress(0);
+    const s3 = await st();
+    res.notes.push(`A: mode ${m0} → ${s3.mode}`);
+    if (s3.mode === m0) res.failures.push(`パッドの A (button 0) で自動/手動が切り替わらない (mode=${s3.mode})`);
+    if (s3.mode !== 1) await padPress(0);
+    // モード2: 左スティック下 (軸1 = +1) で下降 → 左スティック上 (軸1 = -1) で上昇 (自動飛行で部屋の天井近くにいても上昇を測れるように、先に下げる)
+    await simWait(page, 0.8);
+    const yd = (await st()).y;
+    await page.evaluate(() => window.__qaPads.axis(1, 1));
+    await page.waitForFunction((y) => window.__drone.pos.y < Math.min(y - 0.2, 1.2), yd, { polling: 50, timeout: 8000 }).catch(() => {});
+    await page.evaluate(() => window.__qaPads.axis(1, 0));
+    const ydn = (await st()).y;
+    res.notes.push(`左スティック下 (モード2): y ${yd.toFixed(3)} → ${ydn.toFixed(3)}`);
+    if (!(ydn < yd - 0.1)) res.failures.push(`モード2で左スティック下 (軸1=+1) を倒しても下降しない (y ${yd.toFixed(3)} → ${ydn.toFixed(3)})`);
+    await simWait(page, 0.6, 30000);
+    const y0 = (await st()).y;
+    await page.evaluate(() => window.__qaPads.axis(1, -1));
+    await simWait(page, 1.0, 30000);
+    const s4 = await st();
+    await page.evaluate(() => window.__qaPads.axis(1, 0));
+    res.notes.push(`左スティック上 1 秒 (モード2): y ${y0.toFixed(3)} → ${s4.y.toFixed(3)} (+${(s4.y - y0).toFixed(3)} m) input.ly=${s4.ly.toFixed(2)}`);
+    if (!(s4.y - y0 >= 0.2)) res.failures.push(`モード2で左スティック上 (軸1=-1) を 1 秒倒しても上昇しない (+${(s4.y - y0).toFixed(3)} m, input.ly=${s4.ly.toFixed(2)})`);
+    // Back (button 8) = 終了メニュー / B で閉じる (離着陸はしない)
+    await simWait(page, 0.5, 30000);
+    await padPress(8);
+    const s5 = await st();
+    if (!s5.xit) res.failures.push('パッドの Back (button 8) で終了メニュー (xit.open) が開かない');
+    await padPress(1);
+    await rafFrames(page, 8);
+    const s6 = await st();
+    res.notes.push(`Back: xit.open=${s5.xit} → B: xit.open=${s6.xit} state=${s6.state}`);
+    if (s5.xit && s6.xit) res.failures.push('終了メニュー中にパッドの B (button 1) で閉じない');
+    if (s6.state !== 2) res.failures.push(`終了メニューを B で閉じたら離着陸も動いた (state=${s6.state}, 期待 2 = 飛行のまま)`);
+    // 外す: 十字キー左 (button 14 = ArrowLeft) と左スティック右を押したまま外しても、入力が残らない
+    await page.evaluate(() => { const P = window.__qaPads; P.btn(14, 1); P.axis(0, 1); });
+    await rafFrames(page, 3);
+    const yawA = (await st()).yaw;
+    await simWait(page, 0.6, 30000);
+    const s7 = await st();
+    const dYawHold = Math.abs(Math.atan2(Math.sin(s7.yaw - yawA), Math.cos(s7.yaw - yawA)));
+    res.notes.push(`十字キー左 + 左スティック右を押したまま: Δyaw ${dYawHold.toFixed(3)} rad / keys=${s7.keys.join(',')} held=${s7.held.join(',')}`);
+    if (dYawHold < 0.1) res.failures.push(`十字キー左 / 左スティックで旋回しない (Δyaw ${dYawHold.toFixed(3)} rad)`);
+    if (!s7.keys.includes('ArrowLeft')) res.failures.push(`十字キー左 (button 14) で ArrowLeft が押下中にならない (keys=${s7.keys.join(',')})`);
+    await page.evaluate(() => window.__qaPads.unplug());
+    await rafFrames(page, 4);
+    await simWait(page, 0.4, 30000);
+    const s8 = await st();
+    await simWait(page, 0.8, 30000);
+    const s9 = await st();
+    const dYawAfter = Math.abs(Math.atan2(Math.sin(s9.yaw - s8.yaw), Math.cos(s9.yaw - s8.yaw)));
+    res.metrics.yawAfterUnplug = round(dYawAfter, 4);
+    res.notes.push(`外した後: pad.idx=${s9.idx} held=[${s9.held.join(',')}] keys=[${s9.keys.join(',')}] input.lx=${s9.lx} / 0.8 秒の Δyaw ${dYawAfter.toFixed(4)} rad / state=${s9.state}`);
+    if (s9.idx !== -1) res.failures.push(`gamepaddisconnected の後も pad.idx=${s9.idx} (期待 -1)`);
+    if (s9.held.length || s9.keys.includes('ArrowLeft')) res.failures.push(`外した後も押下中のキーが残る (held=[${s9.held.join(',')}] keys=[${s9.keys.join(',')}]): 十字キーが押しっぱなしになる`);
+    if (s9.lx !== 0) res.failures.push(`外した後も input.lx=${s9.lx} (スティックの値が残る)`);
+    if (dYawAfter > 0.02) res.failures.push(`外した後も旋回し続ける (0.8 秒で ${dYawAfter.toFixed(3)} rad)`);
+  });
+  return finish(res);
+}
+
 export const SCENARIOS = {
   boot,
   'mode:mr': modeScenario('mr'),
@@ -1137,4 +1609,8 @@ export const SCENARIOS = {
   onepass,
   natfx,
   natenter,
+  'wind3:exam': wind3exam,
+  'wind3:nature': wind3nature,
+  replay,
+  gamepad,
 };

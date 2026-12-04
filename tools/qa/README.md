@@ -8,12 +8,14 @@
 cd tools/qa && npm install          # 初回のみ
 node tools/qa/run.mjs                              # 作業ツリーだけ
 node tools/qa/run.mjs --ref 30eb8a4                # 作業ツリー と 指定コミット (v1.4) を比較
-node tools/qa/run.mjs --only mode:nature           # 1シナリオだけ (--only mode で mode:* 全部)
+node tools/qa/run.mjs --only mode:nature           # 1シナリオだけ (--only mode で mode:* 全部、--only wind3 で wind3:* 全部)
 node tools/qa/run.mjs --frames 300 --cap 40        # 計測フレーム数 / 1シナリオの計測の打ち切り秒
 ```
 
 - Chrome は環境変数 `QA_CHROME` で指定（既定: `/tmp/claude-0/chs/.../chrome-headless-shell`）。`--use-angle=swiftshader` で描くので GPU は不要です。
 - 出力は `tools/qa/out/`（git 管理外）: `report.md` / `report.json` / `shots/{cur,ref}/*.png` / `diff/*.png`。`--ref` を付けると `git archive` で `out/ref-<sha>/` に展開して同じシナリオを走らせます。
+- 新機能のシナリオ (`wind3:*` `replay` `gamepad`) は、機能が無い版 (`--ref` の旧版) では **SKIP** (判定しない) になる。現在の版で機能が見つからない時は失敗。
+- GitHub Actions (`.github/workflows/qa.yml`) は `--ref 2e53c29` (v1.6-rc) と比較して走らせる (checkout は `fetch-depth: 0`)。
 - 終了コード: 現在の版でシナリオが1つでも失敗したら非0。性能の悪化（+10%超）はレポートに ⚠ で出すだけで失敗にはしません。ref 側の失敗も参考表示のみです。
 - 全体で 6 分以内（`--ref` あり）を目安にしています。
 - 実行順: シナリオごとに cur → ref と ref → cur を交互に入れ替えます（2番目に走る側だけがキャッシュ・JIT・CPU温度の影響を受け続けないように）。
@@ -40,6 +42,10 @@ node tools/qa/run.mjs --frames 300 --cap 40        # 計測フレーム数 / 1�
 | `onepass` | 透明+両面 (`DoubleSide`) の材質は three r170 が毎描画 2パス + `material.needsUpdate=true` (プログラムの再解決・割当) にする。表示中のメッシュに `forceSinglePass` の無い透明+両面があれば失敗 (MR着陸中・飛行中・自然・試験場)。MR で離陸して 120 XRフレーム飛ぶ間の `needsUpdate=true` の回数 (`Material.prototype` の setter を包んで数える) が 0.5/フレームを超えても失敗 |
 | `natfx` | 自然の見た目の更新 (`natFrameBody`) が例外で止まった状態 (`nat.fxOff=true`) でも、写真素材の GPU 転送が進んで全部 ✓ になること (素材の取得を 9 秒遅らせ、世界ができてから `fxOff` を立てる)。続けて MR → 自然に入り直すと `nat.fxOff` が false に戻ること |
 | `natenter` | 自然への初回入場で低ポリの木・雲・グラデーションの空が見えないこと。XRフレームごとに `fade.a` / `world.id` / `vrPhotoMask()` を記録し、暗転が明けた最初のフレームで mask===15 (写真が全部適用済み)、完全な暗転が 4.5 秒以内。続けて空の写真 (`sky_land_4096.jpg`) を 8 秒遅らせても暗転は 4.5 秒以内に明け、写真は後から適用される。暗転の長さは metrics に出る |
+| `wind3:exam` | 風「強」(v1.7、4段階目)。(a) `?wind=3` で開くと `ex.wind===3`・開始画面の `#windsel` が "3"、`C.EX_WIND[3]=[2.0,1.0]`・`C.NAT_WIND_MEAN=[0,1,2.5,4.0]`、`exSetWind(4 / -1 / 'x')` は false (exWindLv は非公開なので戻り値で見る)、試験場に入っても 3 のまま。(b) `exCycleWind` を 3 から4回で 0→1→2→3 (3 の次は 0)・`mrdrone.wind` に保存。(c) 風 強で 1P (ピルエットホバリング。約45秒で最短・不合格区画が半径 2.5 m で最も狭い) のお手本 (`exDemoToggle`) を最後まで: 結果が「お手本」(res=3)、位置の NaN なし、飛行中に不合格区画 (`exZoneRaw`=2) へ 0 フレーム、ホバリング区間の H からの距離 ≤ 1.0 m、最大風速 ≥ 1.5 m/s。お手本の減点は note (⚠) のみ。(c2) フリー練習 (位置安定 ON) で 2 m まで手動で浮上 → 8 秒ホバリング: 水平のずれ ≤ 1.0 m・高さ ≤ 0.5 m。固定時計 50ms/XRフレーム (アプリの dt の上限) でシミュレーションを速く進める。実測値は metrics / note に出す |
+| `wind3:nature` | 自然の風「強」・位置安定 ON (`natSetSeed(12345)`)。B 離陸 → A 手動 → 離陸高度 (約 3 m) で 5 秒: 水平のずれ ≤ 1.5 m。左スティック上 (モード2) で 70 m まで上昇 → 6 秒: 水平のずれ ≤ 10 m (60 m 以上は風 ×2 で突風の山が位置安定の上限を少し超える仕様。許容は保守的で、実測を note に出すので詰めてよい)。風速の平均が 3 m で 1 m/s 超・70 m で 3 m の 1.2 倍超 (高度の増しが効く)、NaN なし、ホバリング中に飛行状態のまま。最後に `natCycleWind` ×4 で 3→0→1→2→3・保存 |
+| `replay` | 試験場の再生 (v1.7 の再生パネルのスティック表示)。1P のお手本で軌跡を作り (`rpPickLatest()` はお手本を返さないので `rec.lastDemo`)、`exDemoStop` → `rpStart` → 組み立て (RP_STAGES) が 30 秒以内に終わる (`rp.on`)、シーク・速さ・一時停止・事象への移動・幽霊の切替で `rp.t` が範囲内・`rec.err` (rpFrame の例外の数) が増えない。スティック表示: `rpStickXY` / `rpPanelDraw` は非公開なので、記録の指令 (S[8..11]) を全標本で書き換えて描かせ、パネルのキャンバス (`rp.pctx`) の黄色の点 (今の位置) の重心をゲージごとに期待値と比べる (±2.5px)。モード2 (左=旋回・昇降 / 右=左右・前後)・モード1 (左=旋回・前後 / 右=左右・昇降。`#stickmode` の change で切替)・NaN→0 と範囲外→±1。`rpExit` で `rpRoot` / `rpPanel` が消える |
+| `gamepad` | PC (XR 非提示) のゲームパッド (Gamepad API)。(1) `?padaxes=3,-2,0,-1` → `pad.map`、`padParseAxes` の不正値 (3個・文字・3桁・空) は null、`padAxes` の並べ替え・反転・Y の向き・NaN→0・範囲外→±1。(2) `isSessionSupported` を false にして (iwer の注入の後に差し替え) 開始画面を PCプレビューの経路にし、偽の `navigator.getGamepads` (標準配置 1台 + 無視されるべき `xr-standard` 1台) と `gamepadconnected` で操作: `xr-standard` の B・スティックは効かない、B (1) で離陸、A (0) で自動→手動、モード2 の左スティック上 (軸1=-1) 1 秒で 0.2 m 以上上昇、Back (8) で終了メニュー (`xit.open`)、B で閉じて離着陸はしない、十字キー左 (14) + スティックを押したまま `gamepaddisconnected` → `pad.idx=-1`・押下中のキー (`keys` / `pad.held`) が残らない・`input.lx=0`・旋回が止まる (0.8 秒で ≤ 0.02 rad) |
 | スクリーンショット | 各モード計測後に `dbg.freeze` で状態を固定して 2 枚撮り、同一版内の差（ノイズ）と、`--ref` 時は版どうしの差を pixelmatch で出す。差分%がノイズを大きく超えたら見た目が変わっている |
 
 フレーム時間は 2 種類出します。「JS」は XR フレームコールバックの所要時間、「GL同期込み」は直後に `readPixels` で描画完了まで待った時間（SwiftShader の描画負荷の代理）。同じ版を2回走らせても絶対値は 10〜25% ほどゆらぐので（CPU負荷の影響）、±25% 以内の差は誤差とみなし、三角形・描画呼び出し・textures など決定的な数字を優先して見てください。ヘッドレスでは JS 側は 1ms 前後で差が出にくく、重さの違いは「GL同期込み」と三角形・描画呼び出しに出ます。
