@@ -1033,7 +1033,7 @@ function stepSimBody(dt) {
   if (world.ex) { ex.preY = pos.y; ex.preVy = vel.y; }       // 接地の速さ (衝突処理で速度が変わる前)
   const hvx = vel.x, hvy = vel.y, hvz = vel.z;
   collide();
-  if (st !== ST_LANDING && Math.hypot(vel.x - hvx, vel.y - hvy, vel.z - hvz) > 1.5 * P.SC) hapticEv('hit');   // 振動: 衝突 (壁・樹木・地面などで 1 ステップに 1.5 m/s 以上速度が変わった。柔らかい縁の押し戻し・着陸の操作中は鳴らさない)
+  if (st !== ST_LANDING && sim.mode !== MODE_AUTO && Math.hypot(vel.x - hvx, vel.y - hvy, vel.z - hvz) > 1.5 * P.SC) hapticEv('hit');   // 振動: 衝突 (壁・樹木・地面などで 1 ステップに 1.5 m/s 以上速度が変わった。柔らかい縁の押し戻し・着陸の操作中は鳴らさない)
   if (!(Number.isFinite(pos.x + pos.y + pos.z + vel.x + vel.y + vel.z + sim.yaw + sim.pitch + sim.roll + sim.thrust))) {   // NaN保険
     pos.set((room.min.x + room.max.x) / 2, sim.groundY || 0, (room.min.z + room.max.z) / 2); vel.set(0, 0, 0);
     sim.yaw = sim.pitch = sim.roll = sim.yawRate = 0; sim.thrust = sim.thrustCmd = C.G; sim.state = ST_LANDED;
@@ -3156,6 +3156,7 @@ function landHere() {                                          // 持ち越さ�
 function applyWorld(w) {
   const id = worldId(w), from = world.id;
   if (id === from) return;
+  hapticCancel();                                              // 前のワールドの出来事の 2 回目の振動を鳴らさない
   const mrLike = (n) => n === 0 || n === 3;                    // パススルーのまま (リグ恒等・実座標) のワールド
   if (id !== 0) {
     if (id === 3) mrxBuild(); else if (id === 1) vrBuildWorld(); else exBuildWorld();
@@ -4322,7 +4323,7 @@ function exSecLaunch() {
   sim.thrust = sim.thrustCmd = C.G; sim.holdXZ = sim.holdY = false; pidPx.reset(); pidPz.reset(); pidPy.reset(); pidVx.reset(); pidVz.reset(); pidVy.reset();
   ex.armed = true; ex.armT = sim.t; ex.touchT = -1; ex.offT = 0; ex.landOK = false; ex.armGap = -1; ex.hint = '';
   ex.wEst.set(0, 0, 0); ex.wDot.set(0, 0, 0); ex.wFf.set(0, 0, 0); exDvx = exDvz = exDyc = 0; ex.pvx = ex.pvz = ex.pyr = 0; ex.axs = ex.azs = ex.yas = 0;
-  ex.started = true; ex.t = 0;
+  ex.started = true; ex.t = 0; ex.paceW = false;               // 時間の目安の振動は 区間ごとに数え直す (ex.t を 0 にしたので)
   exBegin(s.s0 - 1, true);                                      // 直前の手順を「終えた所」にする (指示は言わない。区画・高度・機首はその手順のまま見る)
   ex.anc.x = cm.x; ex.anc.y = cm.y; ex.anc.z = cm.z; ex.anc.yaw = cm.yaw; ex.movedF = false; ex.gap = C.EXJ_GAP;
   s.rep++; exSay(EX_TXT[TX.SEC] + '。' + s.name, TX.SEC);
@@ -4368,7 +4369,7 @@ function exBegin(i, quiet) {
     wobT: 0, wobVT: 0, wobF: false, cv: 0, pc: NaN, jerkF: false, crossT: 0, crossF: false, hLeft: false, slowF: false,
     wind: 0, pb: NaN, hIn: false, left: false, dirF: false, arcBad: 0, arc5: false, yw: 0, pyaw: NaN, pt0: -1, pirT: 0, hoverT: 0, dmv: false, ered: 0 };
   if (!S) return;
-  if (S.k === 'takeoff' && !ex.started) { ex.started = true; ex.t = 0; }
+  if (S.k === 'takeoff' && !ex.started) { ex.started = true; ex.t = 0; ex.paceW = false; }
   if (S.k === 'goto' && S.fx === undefined) { S.fx = cm.x - ex.ox; S.fz = cm.z - ex.oz; }
   if (S.k === 'emg' || (S.k === 'goto' && S.toH)) S.a0 = S.a1 = cm.y;      // 緊急: 宣言した時の高度を保つ
   if (S.txt >= 0 && !quiet) exSay(EX_TXT[S.txt], S.txt);
@@ -4450,7 +4451,7 @@ let exBestCache = null;
 function exBestAll() {
   if (exBestCache) return exBestCache;
   const o = {};
-  try { const s = localStorage.getItem(exBestKey()); if (s) { const j = JSON.parse(s); if (j && typeof j === 'object') for (const it of EX_ITEMS) if (Number.isFinite(j[it.id])) o[it.id] = clamp(j[it.id] | 0, 0, 100); } } catch (e) { /* 保存できない環境 */ }
+  try { const s = localStorage.getItem(exBestKey()); if (s) { const j = JSON.parse(s); if (j && typeof j === 'object') for (const it of EX_ITEMS) if (Number.isFinite(j[it.id])) o[it.id] = clamp(Math.trunc(j[it.id]), 0, 100) || 0; /* | 0 は 2^31 以上 (1e308 など) を 0 や負に変えるので使わない */ } } catch (e) { /* 保存できない環境 */ }
   exBestCache = o; return o;
 }
 function exBestSave(id, score) {
@@ -5861,6 +5862,45 @@ function recMigrate(r) {
   if (!r.sv) r.sv = 1;
   if (!Number.isInteger(r.item) || r.item < 0 || r.item >= EX_NSUBJ) return null;
   if (!Array.isArray(r.faults)) r.faults = []; if (!Array.isArray(r.advice)) r.advice = [];
+  return recSanitize(r);
+}
+/** 壊れた行 (型の違う 点数・結果・時間・減点・指標 など) を直す。正しい行は何も変えない (同じオブジェクトを返す)。直せない行 (受験者名・点数・結果が無い) は null。
+ *  直した後の行は 書き出し → 読み込み (recIoAttempt) でも通る形にする (範囲は recIoAttempt / recIoFaults と同じ)。 */
+function recSanitize(r) {
+  if (typeof r.profile !== 'string') return null;
+  if (typeof r.score !== 'number') r.score = typeof r.score === 'string' && r.score.trim() !== '' ? Number(r.score) : NaN;
+  if (!Number.isFinite(r.score)) return null;
+  if (r.score < 0 || r.score > 100) r.score = clamp(r.score, 0, 100);
+  if (r.result !== 'pass' && r.result !== 'fail' && r.result !== 'abort') return null;
+  const it = EX_ITEMS[r.item], num = (v) => (typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
+  if (r.subj !== it.id) r.subj = it.id;
+  if (r.grade !== undefined && r.grade !== it.grade) r.grade = it.grade;
+  if (r.dur !== undefined && (typeof r.dur !== 'number' || !(r.dur >= 0 && r.dur <= 1e5))) { const d = num(r.dur); r.dur = Number.isFinite(d) ? clamp(d, 0, 1e5) : 0; }
+  if (r.limit !== undefined && (typeof r.limit !== 'number' || !(r.limit >= 0 && r.limit <= 1e5))) { const d = num(r.limit); r.limit = Number.isFinite(d) ? clamp(d, 0, 1e5) : it.limit; }
+  if (r.world !== undefined && r.world !== 'vr' && r.world !== 'mr') r.world = 'vr';
+  if (r.scale !== undefined && (typeof r.scale !== 'number' || !(r.scale >= 0.01 && r.scale <= 1))) r.scale = 1;
+  if (r.wind !== undefined && !(Number.isInteger(r.wind) && r.wind >= 0 && r.wind <= 3)) r.wind = 0;
+  for (const k of ['atti', 'hasTrack', 'fit']) if (r[k] !== undefined && typeof r[k] !== 'boolean') r[k] = !!r[k];
+  for (const k of ['why', 'suggest', 'v', 'date']) if (r[k] !== undefined && typeof r[k] !== 'string') r[k] = '';
+  if (typeof r.name !== 'string') r.name = it.name;
+  const str = (v, n) => (typeof v === 'string' ? (v.length > n ? v.slice(0, n) : v) : v === undefined || v === null ? '' : String(v).slice(0, n));
+  const fin = (v, a, b, d) => (typeof v === 'number' && v >= a && v <= b ? v : Number.isFinite(num(v)) ? clamp(num(v), a, b) : d);
+  if (r.faults.length > 500 || !r.faults.every((f) => recIoObj(f) && typeof f.n === 'string' && typeof f.p === 'number' && f.p >= 0 && f.p <= 1000 && typeof f.t === 'number' && f.t >= -1e3 && f.t <= 1e5
+    && (f.w === undefined || typeof f.w === 'string') && (f.l === undefined || typeof f.l === 'string') && (f.f === undefined || typeof f.f === 'boolean'))) {
+    r.faults = r.faults.filter(recIoObj).slice(0, 500).map((f) => ({ n: str(f.n, 120), w: str(f.w, 200), p: fin(f.p, 0, 1000, 0), t: fin(f.t, -1e3, 1e5, 0), l: str(f.l, 120), f: !!f.f }));
+  }
+  if (r.advice.length > 30 || !r.advice.every((a) => recIoObj(a) && (a.kind === 'fix' || a.kind === 'good') && typeof a.title === 'string' && typeof a.obs === 'string' && (a.tip === undefined || typeof a.tip === 'string'))) {
+    r.advice = r.advice.filter((a) => recIoObj(a) && (a.kind === 'fix' || a.kind === 'good')).slice(0, 30).map((a) => ({ id: str(a.id, 40), kind: a.kind, title: str(a.title, 200), obs: str(a.obs, 600), tip: str(a.tip, 600),
+      pts: fin(a.pts, 0, 1e4, 0), sev: fin(a.sev, -1e6, 1e6, 0), fi: Array.isArray(a.fi) ? a.fi.filter((i) => Number.isInteger(i) && i >= 0 && i <= 499).slice(0, 500) : [] }));
+  }
+  if (r.metrics !== undefined && r.metrics !== null) {
+    if (!recIoObj(r.metrics)) r.metrics = null;
+    else {
+      const m = r.metrics;
+      for (const k of REC_IO_MARR) if (k in m && (!Array.isArray(m[k]) || !m[k].every(recIoObj))) m[k] = Array.isArray(m[k]) ? m[k].filter(recIoObj) : [];
+      for (const k of REC_IO_MOBJ) if (k in m && m[k] !== null && !recIoObj(m[k])) m[k] = null;
+    }
+  }
   return r;
 }
 /** 受験者の要約を読み込む (キャッシュへ)。キャッシュは昇順 (古い → 新しい)。読み込み前に追加された要約は残す。 */
@@ -6937,14 +6977,15 @@ function recSpeechText(s) {
 
 /* ---- 受験者ごとの統計 (概要・提案・推移) ---- */
 /** 集計に使う点数: 「不」(即不合格) は 0 点として扱う (持ち点が残っていても合格ではない)。合格点未満の不合格はその点数。 */
-const recEff = (s) => (s.result === 'fail' && s.why ? 0 : s.score);
+const recEff = (s) => (s.result === 'fail' && s.why ? 0 : Number.isFinite(s.score) ? s.score : 0);   // 点数が数でない行 (壊れた保存) は 0 (平均が NaN にならないように)
 /** 受験者の統計。rows は昇順。中断は回数 (nAll) と練習時間にだけ数え、平均・推移・合格率には入れない。推移は 10 回以上 (直近 5 回とその前の 5 回の平均の差)。 */
 function recStats(rows) {
   const S = [];
   for (let i = 0; i < EX_NSUBJ; i++) S.push({ i, n: 0, pass: 0, best: -1, last: [], avg5: null, trend: 0, trendOk: false, nAll: 0, time: 0 });
   let total = 0;
   for (const s of rows) {
-    total += s.dur || 0; const o = S[s.item]; if (!o) continue; o.nAll++; o.time += s.dur || 0;
+    const du = Number.isFinite(s.dur) ? s.dur : 0;              // 文字列などの時間を足さない (連結になる)
+    total += du; const o = S[s.item]; if (!o) continue; o.nAll++; o.time += du;
     if (s.result === 'abort') continue;
     o.n++; if (s.result === 'pass') o.pass++; const e = recEff(s); if (e > o.best) o.best = e; o.last.push(e);
   }
@@ -7016,6 +7057,22 @@ async function rpFetch(src) {
   const tr = await storeGetTrack(src.id);
   return tr ? rpFromTrack(tr, src) : null;
 }
+const RP_LATEST_TRIES = 5;                                      // 直近の再生: 壊れた軌跡のときに さかのぼる件数の上限
+/** 直近の再生用: src の軌跡が読めない (壊れている・無い) ときは、同じ受験者の 1 つ古い 軌跡のある行へ (最大 RP_LATEST_TRIES 件)。読めた行を rp.src に。 */
+async function rpFetchLatest(src, tok) {
+  let err = null;
+  try { const D = await rpFetch(src); if (D && D.n >= 2) return D; } catch (e) { err = e; }
+  if (src.d && src.ev && src.plan) { if (err) throw err; return null; }   // 今のセッションの試行 (メモリ) はさかのぼらない
+  const rows = storeRows(src.profile); let i = rows.findIndex((r) => r.id === src.id), tries = 1;
+  for (i--; i >= 0 && tries < RP_LATEST_TRIES; i--) {
+    if (!rows[i] || !rows[i].hasTrack) continue;
+    if (tok !== rp.tok) return null;                           // 取り消された
+    tries++;
+    try { const D = await rpFetch(rows[i]); if (D && D.n >= 2) { if (tok === rp.tok) rp.src = rows[i]; return D; } } catch (e) { err = err || e; }
+  }
+  if (err) throw err;                                          // どれも読めない: 「記録を読み込めませんでした」
+  return null;
+}
 /** 直近の再生できる記録 (今のセッションの試行 → 無ければ保存済みの新しい順で軌跡のあるもの)。 */
 function rpPickLatest() {
   if (rec.last && rec.last.profile === prof.name && rec.last.n >= 2) return rec.last;
@@ -7024,13 +7081,13 @@ function rpPickLatest() {
   return null;
 }
 /** 再生を始める。src = 試行 (メモリ) または要約 (保存済み)。科目が違えば その科目へ切り替えてから (VR: 暗転・MR試験: そのまま)。 */
-function rpStart(src) {
+function rpStart(src, latest) {
   if (!src) { exNotice('再生できる記録がありません'); return false; }
   if (!rpCanEnter()) { exNotice('再生は、着陸してモーターを止めている時だけです'); return false; }
   if (rb.open) rbClose(true);
   rp.pending = true; rp.pendT = 0; rp.src = src; rp.data = null; rp.loading = true; rp.switched = false; rp.err = '';
   const tok = ++rp.tok;
-  rpFetch(src).then((D) => { if (tok !== rp.tok) return; rp.loading = false; if (!D || !D.n || D.n < 2) rp.err = 'この記録には軌跡が保存されていません'; else rp.data = D; })
+  (latest ? rpFetchLatest(src, tok) : rpFetch(src)).then((D) => { if (tok !== rp.tok) return; rp.loading = false; if (!D || !D.n || D.n < 2) rp.err = 'この記録には軌跡が保存されていません'; else rp.data = D; })
     .catch(() => { if (tok === rp.tok) { rp.loading = false; rp.err = '記録を読み込めませんでした'; } });
   return true;
 }
@@ -7604,13 +7661,13 @@ function recInputReset() {
 const RB_MET = (item) => [
   { name: '所要時間', unit: '秒', ref: null, get: (s) => (s.metrics && s.metrics.T ? s.metrics.T.total : null) },
   { name: '高度の平均誤差', unit: 'm', ref: 0, get: (s) => (s.metrics && s.metrics.alt ? s.metrics.alt.meanAbs : null) },
-  item === 0 || item === 3 ? { name: '止まる地点の行き過ぎ', unit: 'm', ref: 0, get: (s) => { const a = s.metrics && s.metrics.stops ? s.metrics.stops.filter((q) => q.over !== null) : []; return a.length ? a.reduce((p, q) => p + q.over, 0) / a.length : null; } }
+  item === 0 || item === 3 ? { name: '止まる地点の行き過ぎ', unit: 'm', ref: 0, get: (s) => { const a = s.metrics && Array.isArray(s.metrics.stops) ? s.metrics.stops.filter((q) => q && Number.isFinite(q.over)) : []; return a.length ? a.reduce((p, q) => p + q.over, 0) / a.length : null; } }
     : item === 1 || item === 5 ? { name: '円の半径（平均）', unit: 'm', ref: 2.5, get: (s) => (s.metrics && s.metrics.f8 ? s.metrics.f8.meanR : null) }
     : item === 2 ? { name: '緊急で止まるまで', unit: '秒', ref: 0, get: (s) => (s.metrics && s.metrics.emg && !s.metrics.emg.never ? s.metrics.emg.react : null) }
     : { name: 'ピルエット1回転', unit: '秒', ref: 20, get: (s) => (s.metrics && s.metrics.pir ? s.metrics.pir.T : null) },
 ];
 /** よくある減点の集計の名前: 細目の公式の文言。「不」は理由から数値を除いて まとめる (例:「危険な速度（5.2 m/s）」→「危険な速度」)。 */
-const rbDedName = (f) => (f.f ? '不（' + trunc(String(f.w || f.n).replace(/[（(][^）)]*[）)]/g, '').replace(/[-+]?\d+(\.\d+)?\s*(m\/s|m|秒|°)?/g, '').trim() || '不合格', 18) + '）' : f.n);
+const rbDedName = (f) => (!f || typeof f !== 'object' ? '' : f.f ? '不（' + trunc(String(f.w || f.n).replace(/[（(][^）)]*[）)]/g, '').replace(/[-+]?\d+(\.\d+)?\s*(m\/s|m|秒|°)?/g, '').trim() || '不合格', 18) + '）' : String(f.n == null ? '' : f.n));
 /** 統計 (保存の版 store.rev と受験者が変わった時だけ作り直す)。 */
 function rbStat() {
   const rows = storeRows(prof.name);
@@ -7620,7 +7677,7 @@ function rbStat() {
   for (const s of rows) if (s.result !== 'abort' && per[s.item]) per[s.item].push(s);
   const ded = per.map((arr) => {
     const m = new Map();
-    for (const s of arr.slice(-30)) for (const f of s.faults || []) { const k = rbDedName(f), o = m.get(k) || { name: k, n: 0, pts: 0, fail: !!f.f }; o.n++; o.pts += f.f ? 0 : (f.p || 0); m.set(k, o); }
+    for (const s of arr.slice(-30)) for (const f of Array.isArray(s.faults) ? s.faults : []) { if (!f || typeof f !== 'object') continue; const k = rbDedName(f), o = m.get(k) || { name: k, n: 0, pts: 0, fail: !!f.f }; o.n++; o.pts += f.f || !Number.isFinite(f.p) ? 0 : f.p; m.set(k, o); }
     return Array.from(m.values()).sort((a, b) => (b.fail ? 1 : 0) - (a.fail ? 1 : 0) || b.pts - a.pts || b.n - a.n || (a.name < b.name ? -1 : 1)).slice(0, 8);
   });
   rb.stat = { S: st.subj, total: st.total, per, nAll: rows.length, suggest: recSuggest(null, st), ded };
@@ -8099,7 +8156,7 @@ function recRT(pressed) {
   if (e) { R.down = true; R.t0 = now; R.ok = rpCanEnter() && (!world.mrx || (mrx.rt.ok && !mrx.placing)); }
   else if (!pressed && R.down) {
     R.down = false;
-    if (R.ok && now - R.t0 < C.MRX_HOLD_S * 1000 && !(world.mrx && mrx.rt.fired)) rpStart(rpPickLatest());
+    if (R.ok && now - R.t0 < C.MRX_HOLD_S * 1000 && !(world.mrx && mrx.rt.fired)) rpStart(rpPickLatest(), true);
   }
   return false;
 }
@@ -8148,9 +8205,9 @@ function recKey(e) {
     else return c !== 'KeyH' && c !== 'KeyG';
     return true;
   }
-  if (rp.pending) return c !== 'KeyH';
+  if (rp.pending) { if (c === 'Escape') { rpCancel(''); return true; } return c !== 'KeyH'; }   // 読み込み中の Esc は取り消し (rpCancel が tok を進めるので、遅れて届いた読み込みは捨てられる)
   if (c === 'KeyB') { rbToggle(); return true; }
-  if (c === 'KeyP') { if (rpCanEnter()) rpStart(rpPickLatest()); else exNotice('再生は、着陸してモーターを止めている時だけです'); return true; }
+  if (c === 'KeyP') { if (rpCanEnter()) rpStart(rpPickLatest(), true); else exNotice('再生は、着陸してモーターを止めている時だけです'); return true; }
   return false;
 }
 
@@ -8315,7 +8372,7 @@ function padParseAxes(str) {                                 // '3,-2,0,-1' → 
 const PAD_Q = (() => { try { const q = new URLSearchParams(location.search); return { off: q.get('pad') === '0', axes: padParseAxes(q.get('padaxes')) || PAD_AXES_DEF }; } catch (e) { return { off: false, axes: PAD_AXES_DEF }; } })();
 const pad = { idx: -1, id: '', std: false, prev: [], map: PAD_Q.axes, on: !PAD_Q.off, held: [], bc: [] };   // held: ボタンの押下中として keys に入れたコード (離した時に外す) / bc: ボタン番号 → そのボタンで keys に入れたコード
 const PAD_BTN = [[0, 'KeyM'], [1, 'KeyT'], [2, 'KeyH'], [3, 'KeyY'], [4, 'KeyU'], [5, 'KeyC'], [6, 'KeyG'], [9, 'KeyN'],
-  [8, () => (rb.open || rp.on ? 'Escape' : 'Backspace')], [10, 'KeyJ'], [11, () => (rb.open || rp.on || rp.pending || !world.ex || world.mrx || ex.free ? 'Space' : 'KeyK')], [12, 'ArrowUp'], [13, 'ArrowDown'], [14, 'ArrowLeft'], [15, 'ArrowRight']];   // 標準配置: A/×=自動⇄手動 B/○=離着陸 X/□=HUD Y/△=科目・風 LB=やり直し RB=視点 LT=表示切替 Start=ワールド切替 Back=終了メニュー (再生・記録ボード中は Esc = 閉じる) 左スティック押し込み=J (試験員の指示をもう一度) 右スティック押し込み=Space (試験場の判定のある科目では、再生・記録ボードの外は K = 区間練習の切替) 十字キー=矢印キー (押している間 keys に入る = 再生の送りも同じ) (RT=呼び戻しは軸と同様に毎フレーム)
+  [8, () => (rb.open || rp.on || rp.pending ? 'Escape' : 'Backspace')], [10, 'KeyJ'], [11, () => (rb.open || rp.on || rp.pending || !world.ex || world.mrx || ex.free ? 'Space' : 'KeyK')], [12, 'ArrowUp'], [13, 'ArrowDown'], [14, 'ArrowLeft'], [15, 'ArrowRight']];   // 標準配置: A/×=自動⇄手動 B/○=離着陸 X/□=HUD Y/△=科目・風 LB=やり直し RB=視点 LT=表示切替 Start=ワールド切替 Back=終了メニュー (再生・記録ボード中は Esc = 閉じる) 左スティック押し込み=J (試験員の指示をもう一度) 右スティック押し込み=Space (試験場の判定のある科目では、再生・記録ボードの外は K = 区間練習の切替) 十字キー=矢印キー (押している間 keys に入る = 再生の送りも同じ) (RT=呼び戻しは軸と同様に毎フレーム)
 const PAD_XIT_CLOSE = [1, 8];                                // 終了メニュー中: B / Back = 続ける (閉じる)。終了 (xitEnd) はパッドに割り当てない (誤って終わらせないため。Enter キー / マウスで)
 /** 軸 → [左X, 左Y, 右X, 右Y] (-1..1、Y は上 = +1)。純粋関数: 範囲外の番号・NaN は 0 */
 function padAxes(gp, sp) {
@@ -8407,7 +8464,7 @@ let xrSession = null, placed = false, lastT = 0, noCtrlT = 0, autoTakeoffDone = 
  *  ・振動できない環境 (PCプレビュー・振動の無いゲームパッド) では何もしない。例外は外へ出さない。毎フレーム鳴らさない: 片手ごとに HAP_GAP 秒に 1 回まで。
  *  ・設定: 説明画面のチェック「振動」(保存: localStorage 'mrdrone.haptics' = '0'/'1'。それ以外は ON) / ?haptics=0|1 (保存より優先)。既定 ON。 */
 const HAP_GAP = 0.1;
-const hap = { on: true, count: 0, last: { left: -1, right: -1 } };
+const hap = { on: true, count: 0, gen: 0, last: { left: -1, right: -1 } };   // gen: 後から鳴らす 2 回目 (setTimeout) を無効にする番号 (ワールドを出る・設定を変える時に進める)
 {
   let q = null, sv = null;
   try { q = new URLSearchParams(location.search).get('haptics'); } catch (e) { q = null; }
@@ -8416,7 +8473,7 @@ const hap = { on: true, count: 0, last: { left: -1, right: -1 } };
 }
 /** 設定を変える (save: 保存する)。 */
 function hapticsSet(on, save) {
-  hap.on = !!on;
+  hap.on = !!on; hap.gen++;
   if (save) { try { localStorage.setItem('mrdrone.haptics', hap.on ? '1' : '0'); } catch (e) { /* 保存できない環境 */ } }
   const el = typeof document !== 'undefined' ? document.getElementById('hapsel') : null; if (el) el.checked = hap.on;
   return hap.on;
@@ -8449,7 +8506,8 @@ function haptic(intensity, ms, hand) {
 function hapticEv(kind) {
   try {
     if (!hap.on) return false;
-    const two = (v, ms, gap) => { const r = haptic(v, ms); setTimeout(() => haptic(v, ms), gap); return r; };
+    const g = hap.gen, s0 = xrSession;
+    const two = (v, ms, gap) => { const r = haptic(v, ms); setTimeout(() => { if (hap.gen === g && xrSession === s0) haptic(v, ms); }, gap); return r; };   // 2 回目は 同じセッション・同じワールドのままの時だけ (出た後・設定を変えた後には鳴らさない)
     if (kind === 'hit') return haptic(0.8, 120);
     if (kind === 'ded') return haptic(0.5, 80);
     if (kind === 'fail') return two(0.9, 150, 260);
@@ -8458,6 +8516,8 @@ function hapticEv(kind) {
   } catch (e) { /* 振動は飛行・判定を止めない */ }
   return false;
 }
+/** 予約した 2 回目の振動を無効にする (ワールドを出る時)。hap の定義より前に呼ばれても例外を出さない。 */
+function hapticCancel() { try { hap.gen++; } catch (e) { /* 初期化前 */ } }
 
 function updateHeadXR(frame, ref) {
   const vp = frame.getViewerPose(ref);
@@ -9015,7 +9075,7 @@ async function startXR(roomName) {
 function onXREnd() {
   if (DIAG && diag.began) { diag.began = false; dgFinish(); }   // ?diag: 報告を確定して保存 (セッション情報が消える前)
   netLeave(false);                                           // 退室 (bye を送ってから接続を閉じる)。他機・音・タグは即座に破棄
-  xrSession = null;
+  xrSession = null; hapticCancel();
   stopAudio();
   renderer.setAnimationLoop(null);
   renderer.domElement.style.display = 'none';
@@ -9294,7 +9354,7 @@ function peerOptions() {
   const o = { debug: 0 };
   if (DEBUG && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) {   // テスト専用 (?debug かつ ローカルホストで配信時のみ): ローカルのPeerServerへ向ける
     const q = new URLSearchParams(location.search);
-    if (q.get('peerhost')) { o.host = q.get('peerhost'); if (q.get('peerport')) o.port = +q.get('peerport'); o.path = q.get('peerpath') || '/'; o.secure = q.get('peersecure') === '1'; }
+    if (q.get('peerhost')) { o.host = q.get('peerhost'); if (q.get('peerport')) { const pt = Number(q.get('peerport')); if (Number.isInteger(pt) && pt >= 1 && pt <= 65535) o.port = pt; /* 1–65535 の整数だけ (NaN などは PeerJS へ渡さない) */ } o.path = q.get('peerpath') || '/'; o.secure = q.get('peersecure') === '1'; }
     if (q.get('peerice') === 'none') o.config = { iceServers: [] };
   }
   return o;
@@ -10379,7 +10439,7 @@ const UI_MULTI_ROWS = UI_MR_ROWS.slice(0, 5).concat([['左Y', '位置合わせ�
 /** プレイ方法の定義。world = 開始するワールド / room = ルーム名を使う (みんなで・観戦) / fields = 説明画面に出す設定 (XR端末) / pcFields = PC。
  *  ctl(sm) = 主な操作 (sm = スティックのモード 1|2)。more = 操作一覧だけに出す追加の行。 */
 const UI_MODES = {
-  mr: { kind: 'MR', world: 0, room: false, fields: ['stick', 'hap'], pcFields: [], start: 'MRを開始',
+  mr: { kind: 'MR', world: 0, room: false, fields: ['stick', 'hap'], pcFields: ['hap'], start: 'MRを開始',
     desc: ['Meta Quest のパススルーで、現実の部屋に仮想のドローンが現れます。', '自動モードでは部屋の中を自由に飛び回り、手動モードではコントローラーで操縦します。', '壁や天井、あなたの頭を避けて飛びます。左トリガーでドローン視点のモニターも出せます。'],
     need: ['広めの場所で、周囲の安全を確認してから開始してください。', '部屋の壁や床が認識されない時は、左スティック押込みで「スペース設定」を開けます。', UI_HAND],
     ctl: (sm) => uiStickRows(sm).concat(UI_MR_ROWS), kb: UI_KB_MR, more: [] },

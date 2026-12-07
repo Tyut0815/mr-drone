@@ -2382,7 +2382,7 @@ async function robust(ctx) {
   });
 
   // ---- 2. おかしな URL パラメータ (アプリが読むもの全部)
-  const big = encodeURIComponent('漢字😀‮'.repeat(3000));
+  const big = encodeURIComponent('漢字😀‮'.repeat(120));   // URL 全体を 16KB 未満に (テスト用サーバーのヘッダー上限。超えると読み込みが終わらない)
   const xss = encodeURIComponent(ROB_XSS);
   const U = [
     ['2a 開始画面', `debug&name=${big}${xss}&room=${xss}${big}&sticks=NaN&wind=-1&cap=1e309&comfort=%00&padaxes=99,-99,NaN,1e9&pad=${xss}&voice=${xss}&sway=-1&peerhost=${xss}&peerport=NaN&peerpath=%E0%A4%A&peersecure=-1&peerice=${xss}&diag=${xss}`, true],
