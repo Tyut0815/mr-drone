@@ -2283,6 +2283,7 @@ const robStartState = (page) => page.evaluate(() => {
     xss: window.__qaXss || 0, onerr: document.querySelectorAll('[onerror],[onload]').length, imgs: document.querySelectorAll('img').length,
     proto: ({}).polluted !== undefined || Object.prototype.hasOwnProperty('1P'), best, storeMode: d.store ? d.store.mode : null,
     rows: d.storeRows ? d.storeRows(d.prof.name).length : null, recErr: d.rec ? d.rec.err : 0, recErrLast: d.rec ? d.rec.errLast : '',
+    v18: typeof d.hapticEv === 'function',   // v1.8 候補 (振動あり) 以降: 記録の行の修復 (recSanitize。非公開) で 点数・結果の無い行を捨てる
   };
 });
 const ROB_CTL = /[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/;
@@ -2330,7 +2331,13 @@ async function robust(ctx) {
     const s = await robStartState(page);
     robJudgeStart(res, '1A', s);
     if (s.prof !== SA.prof) res.notes.push(`1A: 受験者名の整形が想定と違う (想定「${SA.prof}」/ 実際「${s.prof}」) → 保存の行は表示されない`);
-    else if (s.storeMode === 'idb' && s.rows !== 2) res.notes.push(`⚠ 1A: 読み込めた要約が ${s.rows} 行 (想定 2 行: 欠けた項目の 2 行だけ。ts・科目・id が不正な 3 行は捨てる)`);
+    else if (s.storeMode === 'idb') {
+      // ts・科目・id が不正な 3 行は捨てる。点数・結果の無い qa-m1 は v1.8 候補以降 (recSanitize) は捨てるので 1 行 (qa-m2 を直した行)、それより前 (v1.6-rc など) は 2 行
+      const want = s.v18 ? 1 : 2;
+      if (s.rows === want) res.notes.push(`1A: 読み込めた要約 ${s.rows} 行 (想定どおり。${s.v18 ? '点数・結果の無い行も捨てる版' : '旧版: 欠けた項目の 2 行を読む'})`);
+      else if (s.rows === 1 || s.rows === 2) res.notes.push(`1A: 読み込めた要約 ${s.rows} 行 (この版の想定は ${want} 行。1〜2 行は許容: 点数・結果の無い行を捨てるかどうかの違い)`);
+      else res.notes.push(`⚠ 1A: 読み込めた要約が ${s.rows} 行 (想定 1〜2 行: ts・科目・id が不正な 3 行は捨てる。点数・結果の無い行は v1.8 候補以降は捨てる)`);
+    }
     const e0 = s.recErr;
     await startViaUi(page, 'exam');
     await waitReady(page, 2).catch((e) => { throw new Error(`1A: 試験場に入れない: ${firstLine(e)}`); });
@@ -2469,15 +2476,24 @@ async function robust(ctx) {
     if (Z.judge) res.failures.push(`3: 連打中に判定の例外 (ex.judgeErr ${Z.judge}): ${Z.judgeLast}`);
     // 同じ乱数種・同じ設定に戻して、もう一度 1P のお手本
     await page.waitForFunction(() => window.__drone.fade.phase === 0, null, { polling: 50, timeout: 20000 }).catch(() => {});
+    // exSetItem は着陸中 (sim.state === 0 = ST_LANDED。__drone は定数を出さない) でないと何もしない。連打の後は区間練習の空中の区間 (exRestartHold → exSecGo で空中に置く) や
+    // 飛行中のことがあるので、暗転が明けて着陸するまで待ち (最大 15 秒)、それでも飛んでいれば exResetDrone で H に戻して止める (section と同じ試験のための近道)
+    await page.evaluate(() => { const d = window.__drone; if (d.sim.mode !== 1) d.exDemoStop(); d.exRestartHold(); });
+    await page.waitForFunction(() => window.__drone.fade.phase === 0, null, { polling: 50, timeout: 15000 }).catch(() => {});
+    let land = await page.evaluate(() => ({ state: window.__drone.sim.state, sec: !!window.__drone.ex.sec }));
+    if (land.state !== 0) {
+      const ok = await page.waitForFunction(() => window.__drone.sim.state === 0 && window.__drone.fade.phase === 0, null, { polling: 50, timeout: land.state === 3 ? 15000 : 3000 }).then(() => true, () => false);   // 3 = ST_LANDING (降りている途中) だけ長く待つ
+      if (!ok) { await page.evaluate(() => window.__drone.exResetDrone()); await rafFrames(page, 3); }
+      res.notes.push(`3: 連打の後、もう一度の後も着陸していなかった (state=${land.state} 区間=${land.sec}) → ${ok ? '着陸を待った' : 'exResetDrone で H に戻して止めた'}`);
+      land = await page.evaluate(() => ({ state: window.__drone.sim.state, sec: !!window.__drone.ex.sec }));
+    }
     const rs = await page.evaluate(([n, b]) => {
       const d = window.__drone;
-      if (d.sim.mode !== 1) d.exDemoStop();
-      d.exRestartHold();
       d.exSetItem(n); d.ex.attempt = b.a0; d.exSetWind(b.w0, false);
-      return { id: d.EX_ITEMS[d.ex.item].id, state: d.sim.state, sec: !!d.ex.sec, disp: d.ex.disp };
+      return { id: d.EX_ITEMS[d.ex.item].id, state: d.sim.state, sec: !!d.ex.sec, disp: d.ex.disp, fade: d.fade.phase };
     }, [EX_P, base0]);
     if (rs.disp !== base0.disp0) { await page.keyboard.press('KeyG'); await rafFrames(page, 3); }
-    if (rs.id !== '1P' || rs.sec) throw new Error(`3: 連打の後に 1P の全体へ戻せない (${rs.id} 区間=${rs.sec} state=${rs.state})`);
+    if (rs.id !== '1P' || rs.sec) throw new Error(`3: 連打の後に 1P の全体へ戻せない (${rs.id} 区間=${rs.sec} state=${rs.state} 暗転=${rs.fade})`);
     if (Date.now() - T0 > 170000) { res.notes.push(`⚠ 3: 時間の上限 (5 分) が近いので連打の後の 1P のお手本を省略 (経過 ${round((Date.now() - T0) / 1000, 0)}s)`); return; }
     const B = await demo();
     res.notes.push(`3: 連打の後の 1P お手本: res=${B.res} ${B.score} 点 [${B.faults.join(' / ')}]`);
@@ -2537,6 +2553,195 @@ async function robust(ctx) {
   return finish(res);
 }
 
+// ---------------------------------------------------------------- haptics: コントローラーの振動 (v1.8 候補)
+// hapticCount (= 設定と片手ごとの 100 ms の間隔を通った回数。振動子が無くても数える) と、iwer のコントローラーの振動子 (GamepadHapticActuator.pulse) に
+// 来た呼び出しで確かめる。お手本では鳴らない / 補助表示の試験で 残り時間 (2 回)・不合格 (2 回) が鳴り、その後は鳴り続けない / ?haptics=0 では鳴らない / 設定の保存
+/** iwer のコントローラーの振動子 (hapticActuators[0].pulse) を包んで window.__qaPulse に [手, 強さ, ms] を記録する。XR 表示中に呼ぶ。包めなければ act=0 */
+const hapPulseRec = (page) => page.evaluate(() => {
+  const d = window.__drone, s = d.xrSession, out = { srcs: 0, act: 0, hands: [], err: '' };
+  window.__qaPulse = window.__qaPulse || [];
+  if (!s || !s.inputSources) return out;
+  for (const src of s.inputSources) {
+    out.srcs++;
+    const g = src && src.gamepad, a = g && g.hapticActuators && g.hapticActuators[0];
+    if (!a || typeof a.pulse !== 'function') continue;
+    if (a.__qaRec) { out.act++; out.hands.push(src.handedness); continue; }
+    const o = a.pulse, h = src.handedness;
+    try { a.pulse = function (v, ms) { window.__qaPulse.push([h, Math.round(v * 100) / 100, ms]); return o.call(this, v, ms); }; } catch (e) { out.err = String(e).slice(0, 80); continue; }
+    if (a.pulse === o) { out.err = '差し替えられない'; continue; }
+    a.__qaRec = true; out.act++; out.hands.push(h);
+  }
+  return out;
+});
+const hapPulses = (page) => page.evaluate(() => (window.__qaPulse || []).slice());
+const hapPulseClear = (page) => page.evaluate(() => { if (window.__qaPulse) window.__qaPulse.length = 0; });
+const hapState = (page) => page.evaluate(() => { const d = window.__drone, el = document.getElementById('hapsel'); return { on: d.hapticsGet(), chk: el ? el.checked : null, ls: localStorage.getItem('mrdrone.haptics'), n: d.hapticCount }; });
+async function hapReopen(page, ctx, query) {
+  await page.goto(`${ctx.baseUrl}/index.html${query ? '?' + query : ''}`, { waitUntil: 'load' });
+  await page.waitForFunction(() => !!document.querySelector('#modeGrid .mode') && !!window.__drone, null, { timeout: 30000 });
+  return hapState(page);
+}
+/** 試験場 (XR) に入って 1P にする。固定時計 50 ms */
+async function hapEnterExam(page) {
+  await startViaUi(page, 'exam');
+  await waitReady(page, 2).catch((e) => { throw new Error(`試験場に入れない: ${firstLine(e)}`); });
+  await waitFrames(page, 10);
+  await page.evaluate((n) => window.__drone.exSetItem(n), EX_P);
+  const id = await page.evaluate(() => window.__drone.EX_ITEMS[window.__drone.ex.item].id);
+  if (id !== '1P') throw new Error(`科目を 1P にできない (exSetItem(${EX_P}) 後 ${id})`);
+  await qaFixedClock(page, 50);
+}
+/** 補助表示・手動で始動 (B と同じ exArmToggle) し、最初の指示 (離陸) から sim 0.5 秒待つ。着陸したまま (スロットルに触れない) */
+async function hapArm(page) {
+  const s = await page.evaluate(() => { const d = window.__drone, e = d.ex; e.disp = 1; d.exApplyDisp(); d.exArmToggle(); return { armed: e.armed, demo: e.demo, mode: d.sim.mode, state: d.sim.state, res: e.res }; });
+  if (!s.armed || s.demo) throw new Error(`試験を始動できない (exArmToggle 後 armed=${s.armed} demo=${s.demo} mode=${s.mode} state=${s.state} res=${s.res})`);
+  await page.waitForFunction(() => { const e = window.__drone.ex; return e.t > 0.5 && e.step && e.step.k !== 'idle'; }, null, { polling: 50, timeout: 30000 })
+    .catch((e) => { throw new Error(`始動の後、最初の指示が出ない: ${firstLine(e)}`); });
+}
+/** 制限時間を今の経過 + sec にして「制限時間超過」で不合格にする (exStep の本物の判定)。結果が出るまで待つ */
+async function hapForceTimeout(page, sec) {
+  await page.evaluate((s) => { const e = window.__drone.ex; e.limit = e.t + s; }, sec);
+  await page.waitForFunction(() => window.__drone.ex.res !== 0, null, { polling: 50, timeout: 20000 }).catch((e) => { throw new Error(`制限時間を縮めても結果が出ない: ${firstLine(e)}`); });
+  return page.evaluate(() => { const e = window.__drone.ex; return { res: e.res, why: e.failWhy, faults: e.faults.length }; });
+}
+async function haptics(ctx) {
+  const res = newResult(), T0 = Date.now();
+  // ---- 1 / 2 / 4: 既定 (ON)。お手本 → 振動の関数 → 補助表示の試験で 残り時間・不合格
+  await withPage(ctx, res, (c) => openWith(c, 'debug'), async ({ page }) => {
+    const f = await page.evaluate(() => { const d = window.__drone; return { ok: !!(d && typeof d.hapticEv === 'function' && typeof d.haptic === 'function' && typeof d.hapticsSet === 'function' && typeof d.hapticsGet === 'function' && 'hapticCount' in d && document.getElementById('hapsel')), ver: (document.getElementById('ver') || {}).textContent || '' }; });
+    if (!f.ok) { skipScenario(ctx, res, `振動 (__drone.hapticEv / haptic / hapticsSet / hapticsGet / hapticCount・#hapsel) が無い版 (${f.ver})`); return; }
+    // (0) 既定: ON・チェックあり・保存なし。hapticsSet(save なし) はチェックを合わせるが保存しない
+    const s0 = await hapState(page);
+    const s0b = await page.evaluate(() => { const d = window.__drone, el = document.getElementById('hapsel'); const r = d.hapticsSet(false); const o = { r, on: d.hapticsGet(), chk: el.checked, ls: localStorage.getItem('mrdrone.haptics'), h: d.haptic(0.5, 80), n: d.hapticCount }; d.hapticsSet(true); o.back = d.hapticsGet(); return o; });
+    res.notes.push(`(0) 既定: hapticsGet=${s0.on} #hapsel=${s0.chk} 保存=${s0.ls} / hapticsSet(false) → ${s0b.r}・#hapsel=${s0b.chk}・保存=${s0b.ls}・haptic()=${s0b.h}・回数 ${s0b.n} / 戻す → ${s0b.back}`);
+    if (s0.on !== true || s0.chk !== true || s0.ls !== null) res.failures.push(`(0) 既定が ON・チェックあり・保存なし でない (hapticsGet=${s0.on} #hapsel=${s0.chk} 保存=${s0.ls})`);
+    if (s0b.r !== false || s0b.on !== false || s0b.chk !== false || s0b.ls !== null || s0b.h !== false || s0b.n !== s0.n || s0b.back !== true) res.failures.push(`(0) hapticsSet(false) (保存なし): 戻り値 ${s0b.r} hapticsGet=${s0b.on} #hapsel=${s0b.chk} 保存=${s0b.ls} haptic()=${s0b.h} 回数 ${s0.n}→${s0b.n} 戻す ${s0b.back} (期待 false・false・false・null・false・変わらない・true)`);
+
+    await hapEnterExam(page);
+    const rec = await hapPulseRec(page);
+    res.notes.push(`振動子: 入力 ${rec.srcs} 個のうち pulse を記録できたもの ${rec.act} (${rec.hands.join(',')})${rec.err ? ' / ' + rec.err : ''}`);
+    if (!rec.act) res.notes.push('⚠ iwer のコントローラーに振動子 (hapticActuators[0].pulse) が無い・包めない: 振動子への呼び出しは確かめず、hapticCount だけで判定する');
+    res.metrics.hapActuators = rec.act;
+
+    // (1) 1P のお手本 (補助表示): 振動は 0 回 (お手本・自動飛行では鳴らさない)。結果は「お手本」で 100 点
+    await page.evaluate(() => { const d = window.__drone; d.ex.disp = 1; d.exApplyDisp(); d.hapticCount = 0; });
+    await hapPulseClear(page);
+    const D = await exDemoRun(page);
+    await sleep(400);   // 2 回目の振動 (setTimeout) が来るなら来るまで
+    const d1 = await page.evaluate(() => ({ n: window.__drone.hapticCount, score: window.__drone.ex.score }));
+    const p1 = await hapPulses(page);
+    Object.assign(res.metrics, { hapDemoCount: d1.n, hapDemoPulses: p1.length, hapDemoRes: D.res, hapDemoScore: d1.score });
+    res.notes.push(`(1) 1P お手本 (補助表示): res=${D.res} ${d1.score} 点 / 振動 ${d1.n} 回・振動子 ${p1.length} 回 [${D.faults.join(' / ')}]`);
+    if (!D.done || D.res !== 3) res.failures.push(`(1) お手本が最後まで飛ばない、または結果が「お手本」でない (done=${D.done} res=${D.res} ${D.failWhy})`);
+    else if (d1.score !== 100) res.failures.push(`(1) お手本が 100 点でない: ${d1.score} 点 [${D.faults.join(' / ')}]`);
+    if (d1.n !== 0 || p1.length) res.failures.push(`(1) お手本で振動した: hapticCount=${d1.n} 振動子 ${p1.length} 回 ${JSON.stringify(p1.slice(0, 4))} (お手本では鳴らさない)`);
+    if (D.w.nan) res.failures.push(`(1) お手本で位置が NaN (${D.w.nan} フレーム)`);
+    await page.evaluate(() => window.__drone.exDemoStop());
+
+    // (4) 振動の関数を直接: 両手に 1 回 / すぐ後は間隔 (100 ms) で通らない / 片手・範囲外の値は 0..1・1 ms 以上に丸める / 知らない出来事は鳴らない / 減点
+    await sleep(200);
+    await hapPulseClear(page);
+    const A = await page.evaluate(async () => {
+      const d = window.__drone, P = window.__qaPulse || [], w = (ms) => new Promise((r) => setTimeout(r, ms)), o = { c0: d.hapticCount };
+      try {
+        o.a = d.haptic(0.5, 80); o.b = d.haptic(0.5, 80); o.c1 = d.hapticCount; o.p1 = P.slice();
+        await w(150); o.l = d.haptic(2, -5, 'left'); o.c2 = d.hapticCount; o.p2 = P.slice(o.p1.length);
+        await w(150); o.u = d.hapticEv('nope'); o.c3 = d.hapticCount; o.dd = d.hapticEv('ded'); o.c4 = d.hapticCount; o.p3 = P.slice(o.p1.length + o.p2.length);
+      } catch (e) { o.err = String(e && e.message || e); }
+      return o;
+    });
+    const pf = (a) => (a || []).map((x) => x.join(':')).join(' ');
+    res.notes.push(`(4) haptic(0.5,80)=${A.a} すぐもう一度=${A.b} 回数 ${A.c0}→${A.c1} 振動子 [${pf(A.p1)}] / haptic(2,-5,'left')=${A.l} → ${A.c2} [${pf(A.p2)}] / hapticEv('nope')=${A.u} → ${A.c3} / hapticEv('ded')=${A.dd} → ${A.c4} [${pf(A.p3)}]`);
+    if (A.err) res.failures.push(`(4) 振動の関数が例外を投げた: ${A.err}`);
+    else {
+      if (A.a !== true || A.c1 !== A.c0 + 1) res.failures.push(`(4) haptic(0.5, 80) が通らない・数えない (戻り値 ${A.a} 回数 ${A.c0}→${A.c1})`);
+      if (A.b !== false) res.failures.push(`(4) 100 ms 以内の 2 回目の haptic が通った (戻り値 ${A.b}。片手ごとに 0.1 秒に 1 回まで)`);
+      if (A.l !== true || A.c2 !== A.c1 + 1) res.failures.push(`(4) 150 ms 後の haptic(2, -5, 'left') が通らない (戻り値 ${A.l} 回数 ${A.c1}→${A.c2})`);
+      if (A.u !== false || A.c3 !== A.c2) res.failures.push(`(4) 知らない出来事 hapticEv('nope') で振動した (戻り値 ${A.u} 回数 ${A.c2}→${A.c3})`);
+      if (A.dd !== true || A.c4 !== A.c3 + 1) res.failures.push(`(4) hapticEv('ded') が 1 回にならない (戻り値 ${A.dd} 回数 ${A.c3}→${A.c4})`);
+      if (rec.act) {
+        const both = (a, v, ms) => a.length === rec.act && a.every((x) => x[1] === v && x[2] === ms) && rec.hands.every((h) => a.some((x) => x[0] === h));
+        if (!both(A.p1, 0.5, 80)) res.failures.push(`(4) haptic(0.5, 80) の振動子への呼び出しが 両手に 1 回ずつ (0.5, 80 ms) でない: [${pf(A.p1)}]`);
+        if (A.p2.length !== 1 || A.p2[0].join(':') !== 'left:1:1') res.failures.push(`(4) haptic(2, -5, 'left') が 左手だけ・強さ 1・1 ms にならない: [${pf(A.p2)}]`);
+        if (!both(A.p3, 0.5, 80)) res.failures.push(`(4) hapticEv('ded') の振動子への呼び出しが 両手に (0.5, 80 ms) でない: [${pf(A.p3)}]`);
+      }
+    }
+
+    // (2) 補助表示の試験 (本物の判定): 制限時間の 8 割で「残りわずか」(軽く 2 回) → 制限時間超過で不合格 (強く 2 回 = 260 ms 後に 2 回目)。その後 2 秒は鳴らない
+    await sleep(300);
+    await hapArm(page);
+    await hapPulseClear(page);
+    const pc = await page.evaluate(() => {
+      const d = window.__drone, e = d.ex, H = window.__qaHap = { c0: d.hapticCount, f0: e.faults.length, paceAt: null };
+      e.limit = (e.t + 0.25) / d.EX_PACE_WARN;   // sim 0.25 秒後に「残りわずか」。不合格はその後 (ここで制限を大きくして止める)
+      window.__qaAfterXrFrame = () => { if (H.paceAt === null && e.paceW) { H.paceAt = e.t; e.limit = 1e6; } };
+      return { t: e.t, limit: e.limit, paceW: e.paceW };
+    });
+    const paceOk = await page.waitForFunction(() => window.__qaHap.paceAt !== null || window.__drone.ex.res !== 0, null, { polling: 50, timeout: 20000 }).then(() => true, () => false);
+    await sleep(400);
+    const pz = await page.evaluate(() => { const d = window.__drone, H = window.__qaHap; window.__qaAfterXrFrame = null; return { at: H.paceAt, dn: d.hapticCount - H.c0, df: d.ex.faults.length - H.f0, res: d.ex.res, paceW: d.ex.paceW }; });
+    const pp = await hapPulses(page);
+    res.metrics.hapPaceDelta = pz.dn;
+    res.notes.push(`(2) 残りわずか: 経過 ${round(pc.t, 2)} s で制限を ${round(pc.limit, 2)} s に → ${pz.at === null ? '来ない' : '経過 ' + round(pz.at, 2) + ' s'} / 振動 +${pz.dn} (期待 2) 減点 +${pz.df} 振動子 [${pf(pp)}]`);
+    if (!paceOk || pz.at === null) res.failures.push(`(2) 制限時間の 8 割を過ぎても「残りわずか」(ex.paceW) にならない (res=${pz.res})`);
+    else if (!(pz.dn >= 1 && pz.dn <= 2 + pz.df)) res.failures.push(`(2) 残りわずか の振動が ${pz.dn} 回 (期待 2。減点 +${pz.df} の分は許容)`);
+    else if (pz.dn !== 2) res.notes.push(`⚠ (2) 残りわずか の振動が ${pz.dn} 回 (期待 2)`);
+    if (rec.act && pz.at !== null && !pp.some((x) => x[1] === 0.3 && x[2] === 40)) res.failures.push(`(2) 残りわずか の振動子への呼び出し (0.3, 40 ms) が無い: [${pf(pp)}]`);
+    if (pz.res !== 0) res.failures.push(`(2) 残りわずか の確かめの間に結果が出た (res=${pz.res})`);
+
+    await sleep(300);
+    await hapPulseClear(page);
+    const c1 = await page.evaluate(() => ({ n: window.__drone.hapticCount, f: window.__drone.ex.faults.length }));
+    const F = await hapForceTimeout(page, 0.2);
+    await sleep(450);   // 2 回目 (260 ms 後) まで
+    const c2 = await page.evaluate(() => window.__drone.hapticCount);
+    const fp = await hapPulses(page);
+    await sleep(2000);
+    const c3 = await page.evaluate(() => ({ n: window.__drone.hapticCount, res: window.__drone.ex.res, armed: window.__drone.ex.armed }));
+    const fp3 = await hapPulses(page);
+    const dF = F.faults - c1.f - 1;   // 減点の数 (不合格の行を除く)
+    Object.assign(res.metrics, { hapFailDelta: c2 - c1.n, hapIdleDelta: c3.n - c2, hapFailPulses: fp.length });
+    res.notes.push(`(2) 不合格: res=${F.res}「${F.why}」/ 振動 +${c2 - c1.n} (期待 2) 減点 +${dF} 振動子 [${pf(fp)}] / その後 2 秒で +${c3.n - c2} (振動子 +${fp3.length - fp.length})`);
+    if (F.res !== 2 || !/制限時間/.test(F.why)) res.failures.push(`(2) 制限時間を過ぎても「制限時間超過」で不合格にならない (res=${F.res} ${F.why})`);
+    if (!(c2 - c1.n >= 1 && c2 - c1.n <= 2 + Math.max(0, dF))) res.failures.push(`(2) 不合格の振動が ${c2 - c1.n} 回 (期待 2 = 強く 2 回。減点 +${dF} の分は許容)`);
+    else if (c2 - c1.n !== 2) res.notes.push(`⚠ (2) 不合格の振動が ${c2 - c1.n} 回 (期待 2)`);
+    if (c3.n !== c2 || fp3.length !== fp.length) res.failures.push(`(2) 不合格の後、何もしない 2 秒の間も振動が続いた (hapticCount +${c3.n - c2} 振動子 +${fp3.length - fp.length})`);
+    if (rec.act && fp.filter((x) => x[1] === 0.9 && x[2] === 150).length < rec.act) res.failures.push(`(2) 不合格の振動子への呼び出し (0.9, 150 ms) が両手に届かない: [${pf(fp)}]`);
+    if (rec.act && fp.some((x) => !(x[1] >= 0 && x[1] <= 1 && x[2] >= 1))) res.failures.push(`(2) 振動子へ範囲外の値: [${pf(fp)}]`);
+    res.metrics.hapPulsesAll = fp3.length;
+  });
+  if (res.missing) return finish(res);
+
+  // ---- 3: ?haptics=0 では同じ不合格でも 0 回 / 保存の '0' でチェックなし / チェックで '1' を保存 / ?haptics=0 は保存より優先 (保存は変えない)
+  await withPage(ctx, res, (c) => openWith(c, 'debug&haptics=0'), async ({ page }) => {
+    const a = await hapState(page);
+    await page.evaluate(() => localStorage.setItem('mrdrone.haptics', '0'));
+    const b = await hapReopen(page, ctx, 'debug');
+    const t = await page.evaluate(() => { const el = document.getElementById('hapsel'); el.checked = true; el.dispatchEvent(new Event('change')); return { on: window.__drone.hapticsGet(), ls: localStorage.getItem('mrdrone.haptics'), chk: el.checked }; });
+    const c = await hapReopen(page, ctx, 'debug&haptics=0');
+    res.notes.push(`(3) ?haptics=0: hapticsGet=${a.on} #hapsel=${a.chk} 保存=${a.ls} / 保存 '0'・パラメータ無し: ${b.on} #hapsel=${b.chk} / チェックを入れる → ${t.on} 保存=${t.ls} / 再び ?haptics=0: ${c.on} #hapsel=${c.chk} 保存=${c.ls}`);
+    if (a.on !== false || a.chk !== false || a.ls !== null) res.failures.push(`(3) ?haptics=0 で開いても OFF・チェックなし・保存なし でない (hapticsGet=${a.on} #hapsel=${a.chk} 保存=${a.ls})`);
+    if (b.on !== false || b.chk !== false) res.failures.push(`(3) 保存が '0' でパラメータ無しなのに ON (hapticsGet=${b.on} #hapsel=${b.chk})`);
+    if (t.on !== true || t.ls !== '1') res.failures.push(`(3) #hapsel にチェックを入れても ON・保存 '1' にならない (hapticsGet=${t.on} 保存=${t.ls})`);
+    if (c.on !== false || c.chk !== false || c.ls !== '1') res.failures.push(`(3) ?haptics=0 が保存 ('1') より優先されない、または保存を書き換えた (hapticsGet=${c.on} #hapsel=${c.chk} 保存=${c.ls})`);
+    await hapEnterExam(page);
+    const rec = await hapPulseRec(page);
+    await hapPulseClear(page);
+    await page.evaluate(() => { window.__drone.hapticCount = 0; });
+    await hapArm(page);
+    const F = await hapForceTimeout(page, 0.3);   // 制限を短くするので「残りわずか」も同時に通る
+    await sleep(600);
+    const z = await page.evaluate(() => { const d = window.__drone; return { n: d.hapticCount, paceW: d.ex.paceW, h: d.haptic(0.5, 80), ev: d.hapticEv('fail'), n2: d.hapticCount }; });
+    const zp = await hapPulses(page);
+    res.metrics.hapOffCount = z.n2;
+    res.notes.push(`(3) ?haptics=0 の試験: res=${F.res}「${F.why}」残りわずか=${z.paceW} / 振動 ${z.n} 回 / haptic()=${z.h} hapticEv('fail')=${z.ev} → ${z.n2} 回 / 振動子 ${zp.length} 回 (記録できた振動子 ${rec.act})`);
+    if (F.res !== 2) res.failures.push(`(3) ?haptics=0: 制限時間を過ぎても不合格にならない (res=${F.res} ${F.why})`);
+    if (z.n || z.n2 || z.h !== false || z.ev !== false || zp.length) res.failures.push(`(3) ?haptics=0 なのに振動した (不合格の後 ${z.n} 回 / haptic()=${z.h} hapticEv('fail')=${z.ev} → ${z.n2} 回 / 振動子 ${zp.length} 回)`);
+  });
+  res.metrics.wallSec = round((Date.now() - T0) / 1000, 0);
+  return finish(res);
+}
+
 export const SCENARIOS = {
   boot,
   'mode:mr': modeScenario('mr'),
@@ -2563,4 +2768,5 @@ export const SCENARIOS = {
   pace,
   section,
   robust,
+  haptics,
 };

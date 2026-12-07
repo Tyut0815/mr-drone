@@ -33,6 +33,7 @@
   #roomWrap label { display:block; font-size:13px; color:var(--muted); margin:0 0 6px; }
   #room { width:100%; box-sizing:border-box; padding:12px 14px; border-radius:12px; border:1px solid #ffffff33; background:#0b0f14aa; color:var(--fg); font-size:16px; font-family:inherit; }
   #room:focus { outline:2px solid var(--accent); outline-offset:1px; }
+  #pilotname::placeholder, #room::placeholder { color:var(--muted); opacity:1; }   /* 既定の灰色 (#757575) は暗い入力欄で 4.5:1 に届かない */
   #ver { margin:10px 0 0; font-size:11px; color:var(--muted); text-align:right; }
   /* PC観戦モードの名簿 (DOM。リモート由来の値は textContent でのみ挿入する)。
      広い画面: 左の縦帯 (3Dビューはその右側だけに描くので名簿が部屋を隠さない) / 狭い画面 (.top): 上の横帯。プロジェクター向けに黒地・白文字の高コントラスト。 */
@@ -47,6 +48,7 @@
   #roster .hrow { color:#9fb0c3; font-size:.78em; padding:0 4px 3px; }
   #roster .row { padding:5px 4px; border-top:1px solid #ffffff24; cursor:pointer; }
   #roster .row:hover { background:#ffffff12; }
+  #roster .row:focus-visible { outline:3px solid #fff; outline-offset:-3px; border-radius:6px; }   /* キーボードで行を選んで Enter / Space = 追尾 */
   #roster .row.dim > span { opacity:.6; }
   #roster .row.dim > .al { opacity:1; }
   #roster .row.fol { background:#ffffff26; border-radius:6px; outline:2px solid #ffffff66; outline-offset:-2px; }
@@ -91,7 +93,7 @@
   button.mode .last { position:absolute; top:10px; right:12px; padding:2px 10px; border-radius:999px; background:var(--accent); color:#06231a; font-size:12px; font-weight:700; }
   #start button:focus-visible { outline:3px solid #fff; outline-offset:3px; box-shadow:0 0 0 7px #38d39f66; }
   .foot #msg { flex:0 0 100%; margin:0; min-height:0; }
-  .foot #msg:empty { display:none; }
+  .foot #msg:empty { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); }   /* 空の間も読み上げ領域 (aria-live) として残す (display:none だと文字が入った時に読み上げられないことがある)。場所は取らない */
   .links { display:flex; align-items:center; justify-content:space-between; gap:12px; }
   .links #ver { margin:0; }
   button.link { width:auto; padding:12px 20px; border-radius:12px; border:1px solid #ffffff33; background:transparent; color:var(--fg); font-size:16px; font-weight:600; font-family:inherit; }
@@ -8054,7 +8056,7 @@ function rbDomOpen() {
   d.style.cssText = 'position:fixed;inset:0;z-index:60;background:rgba(0,0,0,0.55);display:flex;align-items:center;justify-content:center;';
   const box = document.createElement('div'); box.style.cssText = 'position:relative;width:min(96vw,1280px,152vh);line-height:0;';
   const c = rb.cv; c.style.cssText = 'width:100%;height:auto;border-radius:12px;box-shadow:0 8px 40px #000;cursor:pointer;display:block;';
-  c.setAttribute('aria-label', '記録ボード');
+  c.setAttribute('role', 'img'); c.setAttribute('aria-label', '記録ボード');   // canvas の aria-label は role が無いと読まれない
   const hl = document.createElement('div'); hl.style.cssText = 'position:absolute;display:none;box-sizing:border-box;border:3px solid #7fc4ff;background:rgba(47,111,208,0.35);pointer-events:none;border-radius:2px;';
   const onClick = (e) => { const r = c.getBoundingClientRect(); rbClick((e.clientX - r.left) / r.width * RB_W, (e.clientY - r.top) / r.height * RB_H); };
   const onWheel = (e) => { e.preventDefault(); if (rb.page === 2) rbMove(e.deltaY > 0 ? 1 : -1); };
@@ -8828,7 +8830,7 @@ function dgShowCard(text, verdict, title) {
   if (diag.card) { diag.card.remove(); diag.card = null; }
   const col = verdict === '良好' ? '#8dffd8' : verdict === '注意' ? '#ffd479' : verdict === '問題あり' ? '#ff8a8a' : '#b8c6d6';
   const card = dgCardEl('section', 'position:fixed;left:8px;right:8px;bottom:8px;z-index:30;max-height:62vh;display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:14px;background:#0b0f14f2;border:2px solid ' + col + ';color:#e6eef7;font:14px/1.5 sans-serif;box-sizing:border-box');
-  card.id = 'diagCard';
+  card.id = 'diagCard'; card.setAttribute('aria-label', '診断レポート');
   const head = dgCardEl('div', 'display:flex;align-items:center;gap:8px;flex-wrap:wrap');
   head.appendChild(dgCardEl('b', 'font-size:16px', '診断レポート'));
   head.appendChild(dgCardEl('span', 'font-size:16px;font-weight:700;color:' + col, verdict));
@@ -8837,7 +8839,7 @@ function dgShowCard(text, verdict, title) {
   const mk = (label, fn, sec) => { const b = dgCardEl('button', sec ? bs.replace('#38d39f', '#ffffff2a').replace('#06231a', '#fff') : bs, label); b.type = 'button'; b.addEventListener('click', fn); head.appendChild(b); return b; };
   const ta = dgCardEl('textarea', 'flex:1;min-height:200px;width:100%;box-sizing:border-box;background:#05080c;color:#cfe0f2;border:1px solid #ffffff33;border-radius:8px;padding:8px;font:12px/1.45 monospace;resize:none');
   ta.readOnly = true; ta.value = text; ta.setAttribute('aria-label', '診断レポート全文');
-  const st = dgCardEl('span', 'font-size:12px;color:#ffd479;min-width:3em');
+  const st = dgCardEl('span', 'font-size:12px;color:#ffd479;min-width:3em'); st.setAttribute('role', 'status');   // 「コピーしました」「保存しました」を読み上げる
   mk('コピー', () => {
     const fb = () => { try { ta.focus(); ta.select(); ta.setSelectionRange(0, ta.value.length); st.textContent = document.execCommand('copy') ? 'コピーしました' : '全選択しました。長押しでコピーしてください'; } catch (e) { st.textContent = '全選択しました。長押しでコピーしてください'; } };
     try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => { st.textContent = 'コピーしました'; }, fb); else fb(); } catch (e) { fb(); }
@@ -10320,6 +10322,8 @@ function specRosterUpdate() {
       r.children[1].textContent = String(ps.slot + 1);
       const slot = ps.slot;
       r.addEventListener('click', () => { spec.follow = spec.follow === slot ? -1 : slot; spec.userCam = true; specFollowDist(); });   // 行クリックで追尾 (10番以降は数字キーが無いので)
+      r.tabIndex = 0; r.setAttribute('role', 'button'); r.setAttribute('aria-pressed', 'false');   // キーボードでも: 行にフォーカスして Enter / Space (specKey は Enter・Space を使わない)
+      r.addEventListener('keydown', (e) => { if ((e.code === 'Enter' || e.code === 'Space') && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); r.click(); } });
       ps.row = r; spec.rowsSig = '';
     }
     const live = now - ps.lastState < C.NET_LOST_MS;
@@ -10332,7 +10336,8 @@ function specRosterUpdate() {
       if (!on && ps.world === 1 && live && ps.natKnown) { const t2 = '位置安定' + (ps.exHold ? 'ON' : 'OFF'); if (exEl.textContent !== t2) exEl.textContent = t2; if (exEl.hidden) exEl.hidden = false; }   // 自然: 位置安定だけ
       else if (!on && ps.world === 0 && live && ps.mrx) { const t3 = 'MR試験（現実の床に縮尺コース）'; if (exEl.textContent !== t3) exEl.textContent = t3; if (exEl.hidden) exEl.hidden = false; }   // MR試験
       else if (exEl.hidden === on) exEl.hidden = !on; }
-    ps.row.className = 'row' + (ps.specAl && ps.world === spec.world ? '' : ' dim') + (spec.follow === ps.slot ? ' fol' : '');   // 表示していない世界のパイロットは薄く
+    ps.row.className = 'row' + (ps.specAl && ps.world === spec.world ? '' : ' dim') + (spec.follow === ps.slot ? ' fol' : '');
+    { const pr = spec.follow === ps.slot ? 'true' : 'false'; if (ps.row.getAttribute('aria-pressed') !== pr) ps.row.setAttribute('aria-pressed', pr); }   // 追尾中の行   // 表示していない世界のパイロットは薄く
   }
   if (sig !== spec.rowsSig) { spec.rowsSig = sig; for (const ps of pilots) spec.list.appendChild(ps.row); }   // スロット順に並べ直す (appendChild は移動)
 }
