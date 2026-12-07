@@ -66,9 +66,9 @@
   #stickWrap label { display:block; font-size:13px; color:var(--muted); margin:0 0 6px; }
   #stickmode, #windsel, #capsel { width:100%; box-sizing:border-box; padding:11px 12px; border-radius:12px; border:1px solid #ffffff33; background:#0b0f14aa; color:var(--fg); font-size:16px; font-family:inherit; }
   #stickmode:focus, #windsel:focus, #capsel:focus { outline:2px solid var(--accent); outline-offset:1px; }
-  #comfortWrap { margin:0 0 14px; }
-  #comfortWrap label.chk { display:flex; align-items:center; gap:12px; font-size:16px; line-height:1.4; color:var(--fg); cursor:pointer; padding:6px 0; }
-  #comfortWrap input[type=checkbox] { flex:0 0 24px; width:24px; height:24px; margin:0; accent-color:var(--accent); cursor:pointer; }
+  #comfortWrap, #hapWrap { margin:0 0 14px; }
+  #comfortWrap label.chk, #hapWrap label.chk { display:flex; align-items:center; gap:12px; font-size:16px; line-height:1.4; color:var(--fg); cursor:pointer; padding:6px 0; }
+  #comfortWrap input[type=checkbox], #hapWrap input[type=checkbox] { flex:0 0 24px; width:24px; height:24px; margin:0; accent-color:var(--accent); cursor:pointer; }
   #comfortHint { margin:2px 0 0 36px; font-size:13px; line-height:1.5; color:var(--muted); }
   #dCredit { margin:14px 0 0; font-size:12.5px; line-height:1.5; color:var(--muted); }
   #roomHint { margin:6px 0 0; font-size:13px; line-height:1.5; color:var(--muted); }
@@ -201,6 +201,7 @@
               <div id="capWrap"><label for="capsel">字幕の大きさ（試験員の指示）</label><select id="capsel"><option value="0">標準</option><option value="1">大</option><option value="2">特大</option></select></div>
               <div id="comfortWrap"><label class="chk" for="comfortsel"><input id="comfortsel" type="checkbox" checked aria-describedby="comfortHint"><span>一人称の快適モード（酔い軽減）</span></label>
                 <p id="comfortHint">一人称（機体目線）の時だけ働きます。操縦を最大速度の約5割・旋回の約5割に抑えてなめらかにし、視界の周りを暗くします。操縦者目線は変わりません。</p></div>
+              <div id="hapWrap"><label class="chk" for="hapsel"><input id="hapsel" type="checkbox" checked><span>振動（衝突・減点・不合格・残り時間・着陸をコントローラーの振動で知らせる）</span></label></div>
             </div>
           </div>
         </div>
@@ -1030,7 +1031,9 @@ function stepSimBody(dt) {
   control(dt);
   integrate(dt);
   if (world.ex) { ex.preY = pos.y; ex.preVy = vel.y; }       // 接地の速さ (衝突処理で速度が変わる前)
+  const hvx = vel.x, hvy = vel.y, hvz = vel.z;
   collide();
+  if (st !== ST_LANDING && Math.hypot(vel.x - hvx, vel.y - hvy, vel.z - hvz) > 1.5 * P.SC) hapticEv('hit');   // 振動: 衝突 (壁・樹木・地面などで 1 ステップに 1.5 m/s 以上速度が変わった。柔らかい縁の押し戻し・着陸の操作中は鳴らさない)
   if (!(Number.isFinite(pos.x + pos.y + pos.z + vel.x + vel.y + vel.z + sim.yaw + sim.pitch + sim.roll + sim.thrust))) {   // NaN保険
     pos.set((room.min.x + room.max.x) / 2, sim.groundY || 0, (room.min.z + room.max.z) / 2); vel.set(0, 0, 0);
     sim.yaw = sim.pitch = sim.roll = sim.yawRate = 0; sim.thrust = sim.thrustCmd = C.G; sim.state = ST_LANDED;
@@ -1038,7 +1041,7 @@ function stepSimBody(dt) {
     return;
   }
   if (st === ST_TAKEOFF && pos.y >= sim.takeY - 0.06) { sim.state = ST_FLYING; sim.holdY = false; }
-  else if (st === ST_LANDING && pos.y - sim.groundY < 0.02) { sim.state = ST_LANDED; vel.set(0, 0, 0); }
+  else if (st === ST_LANDING && pos.y - sim.groundY < 0.02) { sim.state = ST_LANDED; vel.set(0, 0, 0); hapticEv('ok'); }   // 振動: 着陸した (MR・自然)
   updateMotors(dt, sim.thrust, pitchCmd - sim.pitch, rollCmd - sim.roll, yawCmd - sim.yawRate);
 }
 
@@ -4336,6 +4339,7 @@ function exSecEnd() {
   if (!ex.sec || ex.res || ex.free) return;
   ex.endT = ex.t; ex.gap = -1; ex.res = ex.demo ? 3 : 1; ex.failWhy = ex.demo ? 'お手本飛行（採点対象外）' : '';
   exSay(EX_TXT[TX.SEC_END], TX.SEC_END); exBeep(990, 0.3, 0.16);
+  if (!ex.demo) hapticEv('ok');                                  // 振動: 区間を終えた
 }
 /** 区間練習の切替 (左Y長押し / K / パッドの右スティック押し込み): 全体 → 区間1 → … → 最後の区間 → 全体。判定のある科目で、着陸してモーターを止めている時か、区間練習を終えた後。
  *  機体はHに戻して停止。始めるのは B (空中の区間はその場へ置いて始まる)。 */
@@ -4397,6 +4401,7 @@ function exFault(pts, name, why) {
   if (ex.res || ex.free) return null;
   const f = { pts, name, why: why || '', leg: ex.step ? ex.step.leg : '', t: Math.round(ex.t * 10) / 10 };
   ex.faults.push(f); ex.score = Math.max(0, ex.score - pts); recOnFault(f);
+  if (ex.disp === 1 && !ex.demo) hapticEv('ded');                // 振動: 減点 (補助表示だけ。本番表示では減点を知らせない)
   if (ex.disp === 1) exToast('−' + pts + ' ' + name + (why ? '（' + why + '）' : ''), 1);   // 補助表示だけ。本番表示では減点を知らせない (減点区画への進入の発声だけ別)
   exBeep(pts >= 5 ? 220 : 330, 0.12, ex.disp === 1 ? 0.14 : 0.0); return f;
 }
@@ -4411,6 +4416,7 @@ function exFail(why) {
   const ff = { pts: 0, fail: true, name: '不', why, leg: ex.step ? ex.step.leg : '', t: Math.round(ex.t * 10) / 10 };
   ex.faults.push(ff); recOnFault(ff);
   ex.res = 2; ex.failWhy = why; ex.endT = ex.t; ex.gap = -1; exRunUpdate(); exSay('不合格です。' + why, TX.FAIL); exBeep(160, 0.5, 0.18);
+  if (!ex.demo) hapticEv('fail');                                // 振動: 不合格 (強く2回)
   recEnd();
 }
 /** 着陸して終了。持ち点が合格点未満なら不合格。お手本は「お手本」(採点対象外)。 */
@@ -4427,6 +4433,7 @@ function exFinish() {
   if (!ex.demo) { ex.best = exBestSave(it.id, ex.score); }
   exSay(ex.res === 2 ? '不合格です' : ex.res === 3 ? 'お手本飛行を終わります' : '試験終了です', ex.res === 2 ? TX.FAIL : ex.res === 3 ? TX.DEMO_END : TX.DONE);
   exBeep(ex.res === 2 ? 200 : 990, 0.4, 0.16); if (ex.res === 1) setTimeout(() => exBeep(1320, 0.4, 0.16), 220);
+  if (ex.res !== 3) hapticEv(ex.res === 1 ? 'ok' : 'fail');     // 振動: 合格 (弱く長く) / 持ち点不足の不合格 (強く2回)
   recEnd();
 }
 /** 通し: 同じ級の3科目 (二等: スクエア→8の字→異常事態 / 一等: 高度変化スクエア→ピルエット→緊急着陸8の字) を、やり直さず順に終えると持ち点を引き継いで合計する。 */
@@ -4497,6 +4504,7 @@ function exStep(dt) {
     return;
   }
   ex.t += dt; sv.t += dt;
+  if (!ex.paceW && ex.t >= ex.limit * EX_PACE_WARN) { ex.paceW = true; if (ex.disp === 1 && !ex.demo) hapticEv('pace'); }   // 振動: 時間の目安が「残りわずか」になった (1試行に1回。補助表示だけ)
   // --- 即不合格 ---
   const sp = Math.sqrt(hs * hs + cm.vy * cm.vy);
   if (sp >= C.EX_V_FAIL) { exFail('危険な速度（' + sp.toFixed(1) + ' m/s）'); return; }
@@ -4730,7 +4738,7 @@ function exRestart() {
   const it = EX_ITEMS[ex.item];
   ex.attempt++; ex.seed = 1000 + ex.attempt * 7919 + ex.item * 101 + exOwnSlot() * 13;
   ex.rng = vrRng(ex.seed); ex.demo = sim.mode === MODE_AUTO; ex.free = !!it.free; ex.judgeOff = false;
-  ex.started = false; ex.t = 0; ex.endT = 0; ex.score = 100; ex.faults = []; ex.res = 0; ex.failWhy = ''; ex.result = null; ex.limit = it.limit; ex.landOK = false; ex.best = -1;
+  ex.started = false; ex.paceW = false; ex.t = 0; ex.endT = 0; ex.score = 100; ex.faults = []; ex.res = 0; ex.failWhy = ''; ex.result = null; ex.limit = it.limit; ex.landOK = false; ex.best = -1;
   ex.touchT = -1; ex.offT = 0; ex.gap = -1; ex.armGap = -1; ex.movedF = false; ex.hint = ''; ex.say = ''; ex.txId = ex.free ? TX.FREE : TX.ARM; ex.cap.t = 0; ex.cap.txt = ''; ex.noticeT = 0; ex.notice = '';
   ex.lapN = 0; ex.lapOf = 0; ex.altDev = 0; ex.altTgt = it.alt; ex.altInfo = false; ex.axs = ex.azs = ex.yas = 0; ex.pvx = ex.pvz = ex.pyr = 0;
   ex.obs = exObsOf(EX_COURSES[it.course]);
@@ -8394,6 +8402,62 @@ function updateOrbit() {
  * 17. メインループ
  * ===================================================================== */
 let xrSession = null, placed = false, lastT = 0, noCtrlT = 0, autoTakeoffDone = false;
+/* ---- 振動 (コントローラーのハプティクス): 衝突・減点・不合格・残り時間・着陸/合格を手で知らせる。追加の機材は不要。
+ *  ・XR: session.inputSources の gamepad.hapticActuators[0].pulse(強さ, ms) (無ければ playEffect('dual-rumble'))。PC のゲームパッドは vibrationActuator.playEffect。
+ *  ・振動できない環境 (PCプレビュー・振動の無いゲームパッド) では何もしない。例外は外へ出さない。毎フレーム鳴らさない: 片手ごとに HAP_GAP 秒に 1 回まで。
+ *  ・設定: 説明画面のチェック「振動」(保存: localStorage 'mrdrone.haptics' = '0'/'1'。それ以外は ON) / ?haptics=0|1 (保存より優先)。既定 ON。 */
+const HAP_GAP = 0.1;
+const hap = { on: true, count: 0, last: { left: -1, right: -1 } };
+{
+  let q = null, sv = null;
+  try { q = new URLSearchParams(location.search).get('haptics'); } catch (e) { q = null; }
+  try { sv = localStorage.getItem('mrdrone.haptics'); } catch (e) { sv = null; }
+  hap.on = q === '0' ? false : q === '1' ? true : sv !== '0';
+}
+/** 設定を変える (save: 保存する)。 */
+function hapticsSet(on, save) {
+  hap.on = !!on;
+  if (save) { try { localStorage.setItem('mrdrone.haptics', hap.on ? '1' : '0'); } catch (e) { /* 保存できない環境 */ } }
+  const el = typeof document !== 'undefined' ? document.getElementById('hapsel') : null; if (el) el.checked = hap.on;
+  return hap.on;
+}
+/** 1 回振動させる。hand: 'left' / 'right' / 省略 = 両手。設定 OFF・間隔不足なら false。通ったら hap.count を増やす (振動子が無くても数える)。 */
+function haptic(intensity, ms, hand) {
+  try {
+    if (!hap.on) return false;
+    const now = (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000, hs = hand === 'left' || hand === 'right' ? [hand] : ['left', 'right'];
+    const ok = hs.filter((h) => hap.last[h] < 0 || now - hap.last[h] >= HAP_GAP);
+    if (!ok.length) return false;
+    for (const h of ok) hap.last[h] = now;
+    hap.count++;
+    const v = Math.min(1, Math.max(0, Number(intensity) || 0)), d = Math.max(1, Number(ms) || 0);
+    const fx = (a) => { const r = a.playEffect('dual-rumble', { startDelay: 0, duration: d, weakMagnitude: v, strongMagnitude: v }); if (r && r.catch) r.catch(() => {}); };
+    const srcs = xrSession ? xrSession.inputSources : null;
+    if (srcs) for (let i = 0; i < srcs.length; i++) {
+      const s = srcs[i], a = s && s.gamepad && s.gamepad.hapticActuators && s.gamepad.hapticActuators[0];
+      if (!a || ok.indexOf(s.handedness) < 0) continue;
+      try { if (typeof a.pulse === 'function') { const r = a.pulse(v, d); if (r && r.catch) r.catch(() => {}); } else if (typeof a.playEffect === 'function') fx(a); } catch (e) { /* 振動できない */ }
+    }
+    if (!xrSession && ok.indexOf('left') >= 0) {               // PC のゲームパッド (XRコントローラーは除く)
+      let g; try { g = navigator.getGamepads ? navigator.getGamepads() : null; } catch (e) { g = null; }
+      if (g) for (let i = 0; i < g.length; i++) { const p = g[i], a = p && p.connected !== false && p.mapping !== 'xr-standard' && p.vibrationActuator; if (a && typeof a.playEffect === 'function') { try { fx(a); } catch (e) { /* 振動できない */ } } }
+    }
+    return true;
+  } catch (e) { return false; }
+}
+/** 出来事ごとの振動: hit=衝突 (強く短く) / ded=減点 / fail=不合格 (強く2回) / pace=制限時間が近い (軽く2回) / ok=着陸・合格 (弱く長く)。 */
+function hapticEv(kind) {
+  try {
+    if (!hap.on) return false;
+    const two = (v, ms, gap) => { const r = haptic(v, ms); setTimeout(() => haptic(v, ms), gap); return r; };
+    if (kind === 'hit') return haptic(0.8, 120);
+    if (kind === 'ded') return haptic(0.5, 80);
+    if (kind === 'fail') return two(0.9, 150, 260);
+    if (kind === 'pace') return two(0.3, 40, 120);
+    if (kind === 'ok') return haptic(0.25, 200);
+  } catch (e) { /* 振動は飛行・判定を止めない */ }
+  return false;
+}
 
 function updateHeadXR(frame, ref) {
   const vp = frame.getViewerPose(ref);
@@ -10243,6 +10307,7 @@ if (DEBUG) {
     // --- 時間の目安・字幕の大きさ (v1.7) ---
     EX_PACE_WARN, exPaceOf, exPace, CAP_SZ, CAP_SZ_NAME, CAP_MAXW, capSzLv, capSizeSet, capWrap, capLayout, exCapDraw,
     capSizeGet: () => capSize, get capSize() { return capSize; }, set capSize(n) { capSizeSet(n, false); },
+    hap, haptic, hapticEv, hapticsSet, hapticsGet: () => hap.on, get hapticCount() { return hap.count; }, set hapticCount(n) { hap.count = Number(n) || 0; },   // 振動: hapticCount = 設定と間隔の関門を通った回数 (振動子が無くても数える)
     exCapLayout(txt, lv) { exCapInit(); return capLayout(txt, lv === undefined ? capSize : lv, capMeas); },   // 本物のキャンバスで測った割り付け
     get exCapMesh() { return exCapMesh; }, get exCapCv() { return exCapCtx ? exCapCtx.canvas : null; },
     // --- MR試験 ---
@@ -10314,26 +10379,26 @@ const UI_MULTI_ROWS = UI_MR_ROWS.slice(0, 5).concat([['左Y', '位置合わせ�
 /** プレイ方法の定義。world = 開始するワールド / room = ルーム名を使う (みんなで・観戦) / fields = 説明画面に出す設定 (XR端末) / pcFields = PC。
  *  ctl(sm) = 主な操作 (sm = スティックのモード 1|2)。more = 操作一覧だけに出す追加の行。 */
 const UI_MODES = {
-  mr: { kind: 'MR', world: 0, room: false, fields: ['stick'], pcFields: [], start: 'MRを開始',
+  mr: { kind: 'MR', world: 0, room: false, fields: ['stick', 'hap'], pcFields: [], start: 'MRを開始',
     desc: ['Meta Quest のパススルーで、現実の部屋に仮想のドローンが現れます。', '自動モードでは部屋の中を自由に飛び回り、手動モードではコントローラーで操縦します。', '壁や天井、あなたの頭を避けて飛びます。左トリガーでドローン視点のモニターも出せます。'],
     need: ['広めの場所で、周囲の安全を確認してから開始してください。', '部屋の壁や床が認識されない時は、左スティック押込みで「スペース設定」を開けます。', UI_HAND],
     ctl: (sm) => uiStickRows(sm).concat(UI_MR_ROWS), kb: UI_KB_MR, more: [] },
-  nature: { kind: 'VR', world: 1, room: false, fields: ['stick', 'wind', 'comfort'], pcFields: ['wind', 'comfort'], start: 'VRを開始',
+  nature: { kind: 'VR', world: 1, room: false, fields: ['stick', 'wind', 'comfort', 'hap'], pcFields: ['wind', 'comfort', 'hap'], start: 'VRを開始',
     credit: UI_CREDIT,
     desc: ['写真素材を使った、草原と湖と森が広がる景色の中を、VRで自由に飛行します。', '離着陸場に立って機体を目で追う「操縦者目線」と、機体からの「一人称」を切り替えられます。', '風の強さと位置安定（ON/OFF）で、飛ばし心地を変えられます。一人称は「快適モード」（既定ON）で、速さと旋回を抑え、視界の周りを暗くして酔いにくくします。'],
     need: [UI_WARN_VR, '広めの場所で、周囲の安全を確認してから開始してください。', '酔いやすい人は、操縦者目線（既定）で飛ばしてください。一人称では快適モードをONのままにしてください。', UI_HAND],
     ctl: (sm) => uiStickRows(sm).concat(UI_NAT_ROWS), kb: UI_KB_MR.concat([['G', '位置安定 ON/OFF'], ['Y', '風の強さ（無風 → 弱 → 中 → 強）'], ['C', '視点（操縦者目線 ⇄ 一人称。一人称は快適モードで速さ・旋回を抑えます）']]), more: [] },
-  exam: { kind: 'VR', world: 2, room: false, fields: ['name', 'stick', 'wind', 'cap'], pcFields: ['name', 'wind', 'cap'], start: 'VRを開始',
+  exam: { kind: 'VR', world: 2, room: false, fields: ['name', 'stick', 'wind', 'cap', 'hap'], pcFields: ['name', 'wind', 'cap', 'hap'], start: 'VRを開始',
     desc: ['無人航空機操縦士（一等・二等）の実地試験で出される6科目を、VRの練習場で練習します。', '地面に立ち、試験員の指示（音声と字幕）に従って飛ばします。', '判定のある試験は 1 回ごとに記録され、終了後に自動のアドバイスが出ます（公式の採点・指導ではありません）。'],
     need: [UI_WARN_VR, 'コントローラーが必要です。', '記録は受験者名ごとに分かれます（空欄は「ゲスト」）。', '広めの場所で、周囲の安全を確認してから開始してください。', UI_EXAM_NOTE],
     ctl: (sm) => uiStickRows(sm).concat(UI_EXAM_ROWS), kb: UI_KB_EXAM,
     more: [['左Y長押し', '区間練習の切替（全体 → 区間1 → … → 全体。離陸・ホバリング / 8の字 / 着陸 などの一部だけを繰り返す。記録しません）/ フリー練習: 位置安定 ON/OFF'], ['A', 'フリー練習: 風の強さ'], ['再生中', '右スティック左右 = 送り / 上下 = 速さ / A = 次の減点 / 左Y = 前の出来事 / 左トリガー = お手本 / B = 終了'], ['記録ボード中', '右スティック左右 = ページ / 上下 = 選択 / 右トリガー = 再生 / B = 閉じる']] },
-  mrexam: { kind: 'MR', world: 3, room: false, fields: ['name', 'stick', 'wind', 'cap'], pcFields: ['name', 'wind', 'cap'], start: 'MRを開始',
+  mrexam: { kind: 'MR', world: 3, room: false, fields: ['name', 'stick', 'wind', 'cap', 'hap'], pcFields: ['name', 'wind', 'cap', 'hap'], start: 'MRを開始',
     desc: ['現実の部屋の床に、実地試験の6科目のコースを縮尺（原寸・3/4・1/2・1/3）で描き、立った位置から目視で飛ばして練習します。', '受験者の位置に立ってコースの正面を向き、右トリガーで配置します。', '判定と記録は試験場（VR）と同じです。'],
     need: ['必要な広さ: 原寸 21m×15m、3/4 で 15.75m×11.25m、1/2 で 10.5m×7.5m、1/3 で 7m×5m。', 'コントローラーが必要です。', '壁や家具に重なると、赤い枠と警告が出ます。', '広めの場所で、周囲の安全を確認してから開始してください。', UI_EXAM_NOTE],
     ctl: (sm) => uiStickRows(sm).concat(UI_MRX_ROWS), kb: [['Enter', '配置（長押しで配置し直し）'], ['[ ]', '縮尺'], [', .', '科目']].concat(UI_KB_EXAM, [['矢印キー / WASD', '飛行（試験場と同じ）']]),
     more: [['HUD', '高度と速度は本番の寸法に換算した値（実寸は小さく併記）']] },
-  multi: { kind: 'MR', world: 0, room: true, fields: ['room', 'stick'], pcFields: ['room'], start: 'MRを開始',
+  multi: { kind: 'MR', world: 0, room: true, fields: ['room', 'stick', 'hap'], pcFields: ['room'], start: 'MRを開始',
     desc: ['同じルーム名を入れた人どうしで、同じ空間に複数のドローンを一緒に飛ばします。', 'それぞれが自分のドローンを操縦し、他の人の機体も見えます。', 'まずMRで始まります。飛行中に右スティック長押しで、自然・試験場にも切り替えられます。'],
     need: UI_NET_NEED.concat(['位置合わせ（MR）: 全員が Y ボタンで開始し、同じ2点を同じ順に右トリガーで記録します。Chrome の chrome://flags で「WebXR experiments」が有効なら自動で合います（実験機能）。', 'VRワールド（自然・試験場）に切り替えれば、位置合わせは不要です。', '広めの場所で、周囲の安全を確認してから開始してください。']),
     ctl: (sm) => uiStickRows(sm).concat(UI_MULTI_ROWS), kb: UI_KB_VIEW, more: [],
@@ -10378,6 +10443,9 @@ const UI_MODES = {
   const comfortEl = document.getElementById('comfortsel');   // 一人称の快適モード: ?comfort=0|1 → 前回の値 → ON (comfort の初期値は定義の所で決まる)。選び直したら保存
   comfortEl.checked = comfort.on;
   comfortEl.addEventListener('change', () => { comfortSet(comfortEl.checked, true); });
+  const hapEl = document.getElementById('hapsel');           // 振動: ?haptics=0|1 → 前回の値 → ON (hap.on の初期値は定義の所で決まる)。選び直したら保存
+  hapEl.checked = hap.on;
+  hapEl.addEventListener('change', () => { hapticsSet(hapEl.checked, true); });
   const currentRoom = () => roomEl.value.trim();
   const commitRoom = () => { const r = currentRoom(); try { localStorage.setItem(ROOM_KEY, r); } catch (e) { /* ignore */ } return r; };
 
@@ -10392,7 +10460,7 @@ const UI_MODES = {
   const nameOf = (id) => { const c = cardOf(id); const n = c && c.querySelector('.nm'); return n ? n.textContent : id; };
   const dTitle = $('dTitle'), dKind = $('dKind'), dDesc = $('dDesc'), dNeed = $('dNeed'), dCtl = $('dCtl'), dCtlNote = $('dCtlNote'), dCtlH = $('dCtlH'), dCtlTh1 = $('dCtlTh1'), dSet = $('dSet');
   const roomHint = $('roomHint'), backBtn = $('back');
-  const wraps = { name: $('nameWrap'), room: $('roomWrap'), stick: $('stickWrap'), wind: $('windWrap'), cap: $('capWrap'), comfort: $('comfortWrap') };
+  const wraps = { name: $('nameWrap'), room: $('roomWrap'), stick: $('stickWrap'), wind: $('windWrap'), cap: $('capWrap'), comfort: $('comfortWrap'), hap: $('hapWrap') };
   let cur = null, screen = 'menu', starting = false;
   const isPC = !supported;
   if (supported) { const wc = cardOf('watch'); if (wc) wc.hidden = true; }   // 観戦はPC専用 (Quest では出さない)

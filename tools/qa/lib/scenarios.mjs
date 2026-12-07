@@ -2202,6 +2202,341 @@ async function section(ctx) {
   });
 }
 
+// ---------------------------------------------------------------- robust — 壊れた保存・おかしな URL・キーの連打・入退場の繰り返しで、例外・NaN・止まった状態・資源の増加が無いか
+/** 決まった種の乱数 (mulberry32) */
+const robRng = (seed) => () => { seed = (seed + 0x6D2B79F5) | 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+/** recNameClean と同じ整形 (保存の行の受験者名を合わせるため) */
+const robNameClean = (s) => { let a = Array.from(String(s).replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩﻿]/g, ' ').replace(/\s+/g, ' ').trim()); if (a.length > 16) a = a.slice(0, 16); return a.join('').trim() || 'ゲスト'; };
+const ROB_XSS = '<img src=x onerror=window.__qaXss=1><svg onload=window.__qaXss=2>';
+const ROB_NAME_A = '\u0007QA‮乱\u0000' + 'あ😀'.repeat(20000);
+/** 壊れた保存の2通り。A = 型違い・巨大・JSON の断片 (保存の行は「欠けた項目」程度)、B = __proto__・範囲外・HTML (保存の行も悪意のある形) */
+function robSeedData(v, now) {
+  if (v === 'A') {
+    const P = robNameClean(ROB_NAME_A);
+    return {
+      prof: P,
+      ls: { 'mrdrone.comfort': 'maybe', 'mrdrone.wind': 'NaN', 'mrdrone.capsize': '-1', 'mrdrone.sticks': '3', 'mrdrone.pilotname': ROB_NAME_A,
+        'mrdrone.exbest': '{"1P":', ['mrdrone.exbest:' + P]: '[1,2,3]', 'mrdrone.diag.last': '{"text":12,"verdict":{}}', 'mrdrone.room': 'x'.repeat(100000) + ROB_XSS, 'mrdrone.mode': '__proto__' },
+      att: [
+        { id: 'qa-m1', ts: now - 9000, item: 4, profile: P },                                                                 // 点数・結果・時間が無い
+        { id: 'qa-m2', ts: now - 8000, item: 0, profile: P, result: 'pass', score: '95', dur: '12', faults: 'x', advice: null, hasTrack: true },   // 型違い・軌跡の行は壊れている
+        { id: 'qa-m3', ts: 'yesterday', item: 1, profile: P },                                                               // ts が数でない (読まない)
+        { id: 'qa-m4', ts: now - 7000, item: 99, profile: P },                                                               // 科目が範囲外 (読まない)
+        { id: 77, ts: now - 6000, item: 0, profile: P },                                                                     // id が文字列でない (読まない)
+      ],
+      trk: [{ id: 'qa-m2', n: 5 }],
+    };
+  }
+  return {
+    prof: '__proto__',
+    ls: { 'mrdrone.comfort': 'null', 'mrdrone.wind': '[3]', 'mrdrone.capsize': '1e3', 'mrdrone.sticks': '1e0', 'mrdrone.pilotname': '__proto__',
+      'mrdrone.exbest': '{"__proto__":{"polluted":1,"1P":99},"1P":1e308,"2X":-50,"1H":"77","3P":null}', 'mrdrone.exbest:__proto__': '{"constructor":{"prototype":{"polluted":1}},"1P":150}',
+      'mrdrone.diag.last': JSON.stringify({ text: ROB_XSS, verdict: [ROB_XSS], at: 12345 }), 'mrdrone.room': ROB_XSS, 'mrdrone.mode': 'watch' },
+    att: [{ id: 'qa-h1', ts: now - 5000, item: 4, profile: '__proto__', result: 'fail', why: 'x', score: 50, dur: -1e9, faults: [null, { f: 1 }, 'x'], metrics: { stops: 5, T: 'x', pir: { T: NaN } }, hasTrack: true, scale: {}, world: 'mr', wind: 99, advice: [null] }],
+    trk: [{ id: 'qa-h1', n: 1e9, ev: { n: 3 }, info: null, q: 'abc' }],
+  };
+}
+/** 同じオリジンのページ (アイコンの画像) で localStorage と IndexedDB 'mrdrone' (attempts / tracks) に壊れた値を入れておく */
+async function robSeed(page, baseUrl, S) {
+  await page.goto(`${baseUrl}/icon-192.png`, { waitUntil: 'load' });   // 同じオリジンの軽いページ (index.html を動かさずに保存へ書く)
+  return page.evaluate(async (s) => {
+    localStorage.clear();
+    let lsN = 0; for (const [k, v] of Object.entries(s.ls)) { try { localStorage.setItem(k, v); lsN++; } catch (e) { /* 容量超過 */ } }
+    const p = (r) => new Promise((ok, ng) => { r.onsuccess = () => ok(r.result); r.onerror = () => ng(r.error); });
+    const req = indexedDB.open('mrdrone', 1);
+    req.onupgradeneeded = () => { const db = req.result; db.createObjectStore('attempts', { keyPath: 'id' }).createIndex('profile', 'profile', { unique: false }); db.createObjectStore('tracks', { keyPath: 'id' }); };
+    const db = await p(req);
+    const tx = db.transaction(['attempts', 'tracks'], 'readwrite');
+    for (const r of s.att) tx.objectStore('attempts').put(r);
+    for (const r of s.trk) tx.objectStore('tracks').put(r);
+    await new Promise((ok, ng) => { tx.oncomplete = ok; tx.onerror = () => ng(tx.error); });
+    db.close();
+    return { lsN, att: s.att.length, trk: s.trk.length };
+  }, S);
+}
+/** PCプレビューの window の rAF に渡す時刻を固定の刻みにする (__qaDeskClock.on の間)。同じフレームの複数のコールバックには同じ時刻 */
+function installDeskClock() {
+  const C = window.__qaDeskClock = { on: false, t: 0, step: 50, real: -1 };
+  const orig = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = (cb) => orig((t) => { if (C.on) { if (t !== C.real) { C.real = t; C.t += C.step; } cb(C.t); } else cb(t); });
+}
+async function robOpen(ctx, query, { seed = null, desktop = false } = {}) {
+  const q = await newQaPage(ctx.browser, ctx.injectPath, ctx.track);
+  if (desktop) { await q.page.addInitScript(installDesktopPads); await q.page.addInitScript(installDeskClock); }
+  if (seed) q.seeded = await robSeed(q.page, ctx.baseUrl, seed);
+  await q.page.goto(`${ctx.baseUrl}/index.html?${query}`, { waitUntil: 'load' });
+  await q.page.waitForFunction(() => !!document.querySelector('#modeGrid .mode') && !!window.__drone, null, { timeout: 30000 });
+  return q;
+}
+/** 開始画面の設定・入力欄・注入・汚染の様子 */
+const robStartState = (page) => page.evaluate(() => {
+  const d = window.__drone, $ = (id) => document.getElementById(id), st = $('start');
+  const nm = $('pilotname'), rm = $('room'), cap = $('capsel'), cf = $('comfortsel');
+  const cps = (s) => Array.from(s || '').length;
+  let best = null; try { best = d.exBestAll ? Object.values(d.exBestAll()) : null; } catch (e) { best = 'err ' + e.message; }
+  return {
+    startVis: !!st && !st.classList.contains('hidden') && getComputedStyle(st).display !== 'none', cards: document.querySelectorAll('#modeGrid .mode').length,
+    stick: $('stickmode') && $('stickmode').value, wind: $('windsel') && $('windsel').value, windDef: String(d.C.EX_WIND_DEFAULT), exWind: d.ex.wind,
+    cap: cap ? cap.value : null, comfort: cf ? cf.checked : null, comfortOn: d.comfort ? d.comfort.on : null,
+    name: nm ? nm.value : null, nameCp: nm ? cps(nm.value) : -1, prof: d.prof ? d.prof.name : null, profCp: d.prof ? cps(d.prof.name) : -1,
+    room: rm ? rm.value : null, roomLen: rm ? rm.value.length : -1,
+    xss: window.__qaXss || 0, onerr: document.querySelectorAll('[onerror],[onload]').length, imgs: document.querySelectorAll('img').length,
+    proto: ({}).polluted !== undefined || Object.prototype.hasOwnProperty('1P'), best, storeMode: d.store ? d.store.mode : null,
+    rows: d.storeRows ? d.storeRows(d.prof.name).length : null, recErr: d.rec ? d.rec.err : 0, recErrLast: d.rec ? d.rec.errLast : '',
+  };
+});
+const ROB_CTL = /[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/;
+function robJudgeStart(res, tag, s, { defaults = true } = {}) {
+  res.notes.push(`${tag}: 開始画面 ${s.startVis ? '表示' : '非表示'} カード ${s.cards} / スティック ${s.stick} 風 ${s.wind} (既定 ${s.windDef}) 字幕 ${s.cap} 快適 ${s.comfort} / 名前 ${s.nameCp} 字「${String(s.name).slice(0, 20)}」受験者「${String(s.prof).slice(0, 20)}」/ ルーム ${s.roomLen} 字 / ベスト ${JSON.stringify(s.best)} / 保存 ${s.storeMode} 行 ${s.rows} / rec.err ${s.recErr}`);
+  if (!s.startVis || !s.cards) res.failures.push(`${tag}: 開始画面が出ない (表示=${s.startVis} カード ${s.cards})`);
+  if (s.xss || s.onerr) res.failures.push(`${tag}: 保存・URL の文字列が HTML として入った (__qaXss=${s.xss} onerror/onload の要素 ${s.onerr})`);
+  if (s.proto) res.failures.push(`${tag}: Object.prototype が汚染された (__proto__ の保存値)`);
+  if (s.nameCp > 16 || s.profCp > 16 || ROB_CTL.test(s.name || '') || ROB_CTL.test(s.prof || '')) res.failures.push(`${tag}: 受験者名が整形されていない (${s.nameCp} / ${s.profCp} 字、制御文字 ${ROB_CTL.test(s.prof || '')})`);
+  if (s.roomLen > 40) res.failures.push(`${tag}: ルーム名が 40 文字を超える (${s.roomLen})`);
+  if (!Array.isArray(s.best) || s.best.some((v) => !Number.isFinite(v) || v < 0 || v > 100)) res.failures.push(`${tag}: ベスト得点が範囲 [0,100] の外・数でない: ${JSON.stringify(s.best)}`);
+  if (defaults) {
+    if (s.stick !== '2') res.failures.push(`${tag}: スティックのモードが既定 (2) に戻らない: ${s.stick}`);
+    if (s.wind !== s.windDef || String(s.exWind) !== s.windDef) res.failures.push(`${tag}: 風が既定 (${s.windDef}) に戻らない: 選択 ${s.wind} ex.wind=${s.exWind}`);
+    if (s.cap !== null && s.cap !== '0') res.failures.push(`${tag}: 字幕の大きさが既定 (0) に戻らない: ${s.cap}`);
+    if (s.comfort !== null && (s.comfort !== true || s.comfortOn !== true)) res.failures.push(`${tag}: 快適モードが既定 (ON) に戻らない: ${s.comfort}/${s.comfortOn}`);
+  }
+}
+/** 記録ボードを開いて描かせ、直近の記録の再生を試み (壊れた軌跡なら知らせで終わる)、閉じる。wait = フレーム待ち */
+async function robBoardPoke(page, wait) {
+  await page.evaluate(() => { const d = window.__drone; if (!d.rb.open) d.rbOpen(); });
+  await wait(40);
+  const o = await page.evaluate(() => { const d = window.__drone; const can = d.rpCanEnter(), src = d.rpPickLatest(); return { open: d.rb.open, can, src: src ? String(src.id) : null, ok: can && src ? d.rpStart(src) : false }; });
+  if (o.ok) {
+    await page.waitForFunction(() => !window.__drone.rp.pending, null, { polling: 50, timeout: 20000 }).catch(() => {});
+    await wait(10);
+  }
+  const x = await page.evaluate(() => { const d = window.__drone, r = { on: d.rp.on, pending: d.rp.pending, err: d.rp.err, notice: d.ex.notice }; if (d.rp.on) d.rpExit(); if (d.rb.open) d.rbClose(); return r; });
+  await wait(5);
+  return { ...o, ...x };
+}
+
+async function robust(ctx) {
+  const res = newResult(), T0 = Date.now(), cur = ctx.key !== 'ref';
+  const partSkip = (why) => { res.notes.push(`${cur ? '' : 'スキップ: '}${why}`); if (cur) res.failures.push(`機能が見つからない: ${why} (現在の版では失敗にする)`); };
+  const now = Date.now();
+
+  // ---- 1A. 壊れた保存 (型違い・巨大・断片) → XR で 試験場 → 記録ボード・再生 → 自然 → MR
+  const SA = robSeedData('A', now);
+  await withPage(ctx, res, (c) => robOpen(c, 'debug', { seed: SA }), async (q) => {
+    const { page } = q;
+    res.notes.push(`1A: 保存に入れた値 localStorage ${q.seeded.lsN} 件 / attempts ${q.seeded.att} 行 / tracks ${q.seeded.trk} 行`);
+    await page.waitForFunction(() => { const s = window.__drone.store; return !s || s.mode !== 'init'; }, null, { timeout: 10000 }).catch(() => {});
+    await sleep(300);
+    const s = await robStartState(page);
+    robJudgeStart(res, '1A', s);
+    if (s.prof !== SA.prof) res.notes.push(`1A: 受験者名の整形が想定と違う (想定「${SA.prof}」/ 実際「${s.prof}」) → 保存の行は表示されない`);
+    else if (s.storeMode === 'idb' && s.rows !== 2) res.notes.push(`⚠ 1A: 読み込めた要約が ${s.rows} 行 (想定 2 行: 欠けた項目の 2 行だけ。ts・科目・id が不正な 3 行は捨てる)`);
+    const e0 = s.recErr;
+    await startViaUi(page, 'exam');
+    await waitReady(page, 2).catch((e) => { throw new Error(`1A: 試験場に入れない: ${firstLine(e)}`); });
+    await qaFixedClock(page, 50);
+    const bp = await robBoardPoke(page, (n) => waitFrames(page, n));
+    res.notes.push(`1A: 記録ボード → 再生の元 ${bp.src} rpStart=${bp.ok} → rp.on=${bp.on} err「${bp.err}」知らせ「${bp.notice}」`);
+    if (bp.on || bp.pending) res.failures.push(`1A: 壊れた軌跡の再生が終わらない (rp.on=${bp.on} pending=${bp.pending})`);
+    for (const w of [1, 0]) {
+      const ok = await page.evaluate((t) => window.__drone.vrRequestWorld(t), w);
+      if (!ok) throw new Error(`1A: vrRequestWorld(${w}) が拒否された`);
+      await waitReady(page, w).catch((e) => { throw new Error(`1A: ワールド ${w} に入れない: ${firstLine(e)}`); });
+      await waitFrames(page, 20);
+    }
+    const e1 = await page.evaluate(() => ({ n: window.__drone.rec.err, last: window.__drone.rec.errLast, nan: !Number.isFinite(window.__drone.pos.x + window.__drone.pos.y + window.__drone.pos.z) }));
+    res.metrics.r1aRecErr = e1.n - e0;
+    if (e1.n > e0) res.failures.push(`1A: 欠けた項目の保存の行で記録の処理に例外 (rec.err +${e1.n - e0}): ${e1.last}`);
+    if (e1.nan) res.failures.push('1A: 機体の位置が NaN');
+  });
+
+  // ---- 1B. 悪意のある保存 (__proto__・範囲外・HTML) → PCプレビュー (MR) → 試験場 → 記録ボード・再生
+  const SB = robSeedData('B', now);
+  await withPage(ctx, res, (c) => robOpen(c, 'debug', { seed: SB, desktop: true }), async (q) => {
+    const { page } = q;
+    await page.waitForFunction(() => { const s = window.__drone.store; return !s || s.mode !== 'init'; }, null, { timeout: 10000 }).catch(() => {});
+    await sleep(300);
+    const s = await robStartState(page);
+    robJudgeStart(res, '1B', s);
+    const card = await page.evaluate(() => { const c = document.getElementById('diagCard'); return c ? { shown: !c.hidden && getComputedStyle(c).display !== 'none', html: c.querySelectorAll('img,[onerror],[onload]').length > 0, text: c.textContent.slice(0, 80) } : null; });
+    res.notes.push(`1B: 前回の診断カード ${card ? (card.shown ? '表示' : '非表示') : 'なし'} ${card ? '「' + card.text.replace(/\s+/g, ' ') + '」' : ''}`);
+    if (card && card.html) res.failures.push('1B: 前回の診断の保存値が HTML としてカードに入った');
+    const e0 = s.recErr;
+    await page.evaluate(() => { const c = document.getElementById('diagCard'); const b = c && Array.from(c.querySelectorAll('button')).find((x) => x.textContent === '閉じる'); if (b) b.click(); });
+    await page.click('#modeGrid .mode[data-mode="mr"]');
+    await page.waitForSelector('#btn:not([disabled])', { timeout: 10000 });
+    await page.click('#btn');
+    const started = await page.waitForFunction(() => document.getElementById('start').classList.contains('hidden') && window.__drone.placed, null, { polling: 100, timeout: 20000 }).then(() => true, () => false);
+    if (!started) throw new Error('1B: PCプレビューを開始できない');
+    await page.evaluate(() => { const C = window.__qaDeskClock; if (C) { C.t = performance.now(); C.on = true; } });
+    await rafFrames(page, 10);
+    if (!(await page.evaluate(() => window.__drone.vrRequestWorld(2)))) throw new Error('1B: vrRequestWorld(2) が拒否された');
+    await page.waitForFunction(() => { const d = window.__drone; return d.world.id === 2 && d.fade.phase === 0; }, null, { polling: 100, timeout: 30000 }).catch((e) => { throw new Error(`1B: PCプレビューで試験場に入れない: ${firstLine(e)}`); });
+    const bp = await robBoardPoke(page, (n) => rafFrames(page, n));
+    res.notes.push(`1B: 記録ボード → 再生の元 ${bp.src} rpStart=${bp.ok} → rp.on=${bp.on} err「${bp.err}」知らせ「${bp.notice}」`);
+    if (bp.on || bp.pending) res.failures.push(`1B: 壊れた軌跡の再生が終わらない (rp.on=${bp.on} pending=${bp.pending})`);
+    const e1 = await page.evaluate(() => ({ n: window.__drone.rec.err, last: window.__drone.rec.errLast }));
+    res.metrics.r1bRecErr = e1.n - e0;
+    // 悪意のある行 (faults に null・metrics.stops が配列でない) は記録ボードの描画で例外になりうる (rbJob の try で数えるだけ)。失敗にはせず注意として出す
+    if (e1.n > e0) res.notes.push(`⚠ 1B: 悪意のある保存の行で記録ボードの処理に例外 (rec.err +${e1.n - e0}, 捕捉済み): ${e1.last}`);
+  });
+
+  // ---- 2. おかしな URL パラメータ (アプリが読むもの全部)
+  const big = encodeURIComponent('漢字😀‮'.repeat(3000));
+  const xss = encodeURIComponent(ROB_XSS);
+  const U = [
+    ['2a 開始画面', `debug&name=${big}${xss}&room=${xss}${big}&sticks=NaN&wind=-1&cap=1e309&comfort=%00&padaxes=99,-99,NaN,1e9&pad=${xss}&voice=${xss}&sway=-1&peerhost=${xss}&peerport=NaN&peerpath=%E0%A4%A&peersecure=-1&peerice=${xss}&diag=${xss}`, true],
+    ['2b 開始の指定', `debug&mode=${xss}&world=%ED%A0%80${xss}&name=__proto__&room=&wind=&cap=&sticks=&comfort=&padaxes=&mode=exam`, false],
+  ];
+  for (const [tag, query, onStart] of U) {
+    await withPage(ctx, res, (c) => openWith(c, query), async ({ page }) => {
+      await sleep(onStart ? 500 : 3000);
+      const s = await robStartState(page);
+      const xr = await page.evaluate(() => window.__drone.renderer.xr.isPresenting);
+      if (onStart) robJudgeStart(res, tag, s, { defaults: true });
+      else {
+        res.notes.push(`${tag}: 開始画面 ${s.startVis ? '表示' : '非表示'} XR提示 ${xr} 受験者「${s.prof}」`);
+        if (s.xss || s.onerr) res.failures.push(`${tag}: URL の文字列が HTML として入った (__qaXss=${s.xss} onerror/onload ${s.onerr})`);
+        if (s.proto) res.failures.push(`${tag}: Object.prototype が汚染された`);
+      }
+      if (onStart) {
+        const exp = new URLSearchParams(query).get('room').slice(0, 40);
+        if (s.room !== exp) res.failures.push(`${tag}: ルーム名の欄が URL の値 (先頭 40 文字) をそのまま表示しない: 「${String(s.room).slice(0, 40)}」`);
+        const pad = await page.evaluate(() => { const d = window.__drone; return d.pad ? JSON.stringify(d.pad.map) : null; });
+        if (pad !== null) { res.notes.push(`${tag}: ?padaxes=99,-99,NaN,1e9 → pad.map=${pad}`); if (pad !== JSON.stringify([{ i: 0, s: 1 }, { i: 1, s: 1 }, { i: 2, s: 1 }, { i: 3, s: 1 }])) res.failures.push(`${tag}: 不正な ?padaxes が既定の並びにならない: ${pad}`); }
+      }
+    });
+  }
+
+  // ---- 3. PCプレビューの試験場でキーの連打 (固定の種) → Esc の連打で正常に戻る → 1P のお手本が最初と同じ結果
+  await withPage(ctx, res, (c) => robOpen(c, 'debug', { desktop: true }), async ({ page }) => {
+    await page.click('#modeGrid .mode[data-mode="exam"]');
+    await page.waitForSelector('#btn:not([disabled])', { timeout: 10000 });
+    await page.click('#btn');
+    await page.waitForFunction(() => { const d = window.__drone; return document.getElementById('start').classList.contains('hidden') && d.placed && d.world.id === 2 && d.fade.phase === 0; }, null, { polling: 100, timeout: 30000 })
+      .catch((e) => { throw new Error(`3: PCプレビューで試験場に入れない: ${firstLine(e)}`); });
+    await page.evaluate(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); const C = window.__qaDeskClock; C.t = performance.now(); C.on = true; });
+    await rafFrames(page, 5);
+    const base0 = await page.evaluate((n) => { const d = window.__drone; if (d.sim.mode !== 1) d.exDemoStop(); d.exSetItem(n); return { a0: d.ex.attempt, w0: d.ex.wind, disp0: d.ex.disp, id: d.EX_ITEMS[d.ex.item].id }; }, EX_P);
+    if (base0.id !== '1P') throw new Error(`3: 科目を 1P にできない (${base0.id})`);
+    const demo = async () => { const r = await exDemoRun(page); r.score = await page.evaluate(() => window.__drone.ex.score); await page.evaluate(() => window.__drone.exDemoStop()); await rafFrames(page, 3); return r; };
+    // 連打の前のお手本は飛ばさない (時間の節約): 連打の後に、ここで覚えた乱数種 (ex.attempt)・風・表示に戻して 1P のお手本を飛ばし、既知の結果 (お手本・100 点) と比べる
+    // 毎フレームの監視: 位置・速度・機首・点数の NaN
+    await page.evaluate(() => {
+      const d = window.__drone, m = window.__qaRob = { on: true, n: 0, nan: 0, at: null };
+      const f = () => { if (!m.on) return; m.n++; const v = [d.pos.x, d.pos.y, d.pos.z, d.vel.x, d.vel.y, d.vel.z, d.sim.yaw, d.ex.score, d.ex.t]; if (v.some((x) => !Number.isFinite(x)) && !m.nan++) m.at = { t: d.sim.t, v: v.map(String) }; requestAnimationFrame(f); };
+      requestAnimationFrame(f);
+    });
+    const KEYS = ['KeyK', 'KeyU', 'KeyJ', 'KeyP', 'KeyB', 'Escape', 'Backspace', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Digit1', 'Digit2', 'Digit3',
+      'KeyM', 'KeyT', 'KeyH', 'KeyG', 'KeyY', 'KeyC', 'KeyE', 'KeyQ', 'KeyO', 'KeyR', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'Comma', 'Period', 'BracketLeft', 'BracketRight'];   // Enter (終了メニューの「終了」) と N (ワールドの切替) は除く
+    const rnd = robRng(20261207), e0 = await page.evaluate(() => window.__drone.rec.err);
+    const t0 = await page.evaluate(() => window.__drone.sim.t), w0 = Date.now(), held = new Map(), cnt = { press: 0, hold: 0, macro: 0, rp: 0, board: 0 };
+    for (let i = 0; ; i++) {
+      const st = await page.evaluate(() => ({ t: window.__drone.sim.t, start: !document.getElementById('start').classList.contains('hidden') }));
+      if (st.start) throw new Error(`3: 連打の途中で開始画面に戻った (${i} 回目)`);
+      if (st.t - t0 >= 10 || Date.now() - w0 > 40000) break;
+      for (const [k, left] of held) { if (left <= 0) { await page.keyboard.up(k); held.delete(k); } else held.set(k, left - 1); }
+      const r = rnd();
+      if (r < 0.08) {
+        cnt.macro++;
+        const m = Math.floor(rnd() * 4);
+        if (m === 0) { await page.keyboard.press('KeyU'); await page.keyboard.press('KeyB'); cnt.board++; }          // やり直し → 記録ボード
+        else if (m === 1) { const ok = await page.evaluate(() => { const d = window.__drone; if (d.xit && d.xit.open && d.xitClose) d.xitClose(); if (!d.rpCanEnter()) return false; return d.rpStart(d.rpPickLatest() || d.rec.lastDemo); }); if (ok) cnt.rp++; }   // 再生
+        else if (m === 2) await page.keyboard.press('KeyY');                                                          // 科目の切替
+        else await page.keyboard.press('KeyK');                                                                       // 区間の切替
+      } else if (r < 0.25) { const k = KEYS[Math.floor(rnd() * KEYS.length)]; if (!held.has(k)) { await page.keyboard.down(k); held.set(k, 1 + Math.floor(rnd() * 6)); cnt.hold++; } }
+      else { await page.keyboard.press(KEYS[Math.floor(rnd() * KEYS.length)]); cnt.press++; }
+      await rafFrames(page, 1 + Math.floor(rnd() * 3));
+    }
+    for (const k of held.keys()) await page.keyboard.up(k);
+    const tB = await page.evaluate(() => window.__drone.sim.t);
+    res.notes.push(`3: 連打 sim ${round(tB - t0, 1)}s (${round((Date.now() - w0) / 1000, 0)}s): 押す ${cnt.press} 押しっぱなし ${cnt.hold} まとめ操作 ${cnt.macro} (記録ボード ${cnt.board} 再生 ${cnt.rp})`);
+    await page.waitForFunction(() => !window.__drone.rp.pending, null, { polling: 50, timeout: 20000 }).catch(() => {});
+    for (let i = 0; i < 6; i++) { await page.keyboard.press('Escape'); await rafFrames(page, 3); }
+    await rafFrames(page, 5);
+    const Z = await page.evaluate(() => {
+      const d = window.__drone, m = window.__qaRob; m.on = false;
+      return { rb: d.rb.open, rp: d.rp.on, pend: d.rp.pending, xit: d.xit.open, start: !document.getElementById('start').classList.contains('hidden'), world: d.world.id, fade: d.fade.phase, keys: Array.from(d.keys || []),
+        fin: [d.pos.x, d.pos.y, d.pos.z, d.vel.x, d.vel.y, d.vel.z].every(Number.isFinite), n: m.n, nan: m.nan, at: m.at, err: d.rec.err, errLast: d.rec.errLast, judge: d.ex.judgeErr, judgeLast: d.ex.judgeLast };
+    });
+    res.notes.push(`3: Esc の連打の後: 記録ボード ${Z.rb} 再生 ${Z.rp}/${Z.pend} 終了メニュー ${Z.xit} 開始画面 ${Z.start} ワールド ${Z.world} 押下中 [${Z.keys.join(',')}] / 監視 ${Z.n} フレーム NaN ${Z.nan}`);
+    if (Z.nan) res.failures.push(`3: 連打中に位置・速度・点数が NaN (${Z.nan} フレーム。最初 ${JSON.stringify(Z.at)})`);
+    if (!Z.fin) res.failures.push('3: 連打の後の位置・速度が NaN');
+    if (Z.rb || Z.rp || Z.pend || Z.xit) res.failures.push(`3: Esc の連打で元に戻らない (記録ボード ${Z.rb} 再生 ${Z.rp} 組み立て中 ${Z.pend} 終了メニュー ${Z.xit})`);
+    if (Z.start || Z.world !== 2) res.failures.push(`3: 連打で試験場から出た (開始画面 ${Z.start} ワールド ${Z.world})`);
+    if (Z.keys.length) res.failures.push(`3: キーを離した後も押下中のキーが残る: ${Z.keys.join(',')}`);
+    if (Z.err > e0) res.failures.push(`3: 連打中に記録の処理で例外 (rec.err +${Z.err - e0}): ${Z.errLast}`);
+    if (Z.judge) res.failures.push(`3: 連打中に判定の例外 (ex.judgeErr ${Z.judge}): ${Z.judgeLast}`);
+    // 同じ乱数種・同じ設定に戻して、もう一度 1P のお手本
+    await page.waitForFunction(() => window.__drone.fade.phase === 0, null, { polling: 50, timeout: 20000 }).catch(() => {});
+    const rs = await page.evaluate(([n, b]) => {
+      const d = window.__drone;
+      if (d.sim.mode !== 1) d.exDemoStop();
+      d.exRestartHold();
+      d.exSetItem(n); d.ex.attempt = b.a0; d.exSetWind(b.w0, false);
+      return { id: d.EX_ITEMS[d.ex.item].id, state: d.sim.state, sec: !!d.ex.sec, disp: d.ex.disp };
+    }, [EX_P, base0]);
+    if (rs.disp !== base0.disp0) { await page.keyboard.press('KeyG'); await rafFrames(page, 3); }
+    if (rs.id !== '1P' || rs.sec) throw new Error(`3: 連打の後に 1P の全体へ戻せない (${rs.id} 区間=${rs.sec} state=${rs.state})`);
+    if (Date.now() - T0 > 170000) { res.notes.push(`⚠ 3: 時間の上限 (5 分) が近いので連打の後の 1P のお手本を省略 (経過 ${round((Date.now() - T0) / 1000, 0)}s)`); return; }
+    const B = await demo();
+    res.notes.push(`3: 連打の後の 1P お手本: res=${B.res} ${B.score} 点 [${B.faults.join(' / ')}]`);
+    Object.assign(res.metrics, { r3DemoRes: B.res, r3DemoScore: B.score, r3DemoSimSec: round(B.simDur, 1) });
+    if (!B.done || B.res !== 3) res.failures.push(`3: 連打の後の 1P のお手本が終わらない・結果が「お手本」でない (res=${B.res} ${B.failWhy})`);
+    else if (B.score !== 100) res.failures.push(`3: 連打の後の 1P のお手本が 100 点でない: ${B.score} 点 [${B.faults.join(' / ')}] (XR の固定時計では 100 点。PCプレビューの固定時計でも同じはず)`);
+  });
+
+  if (Date.now() - T0 > 200000) { res.notes.push(`⚠ 4: 時間の上限 (5 分) が近いので入退場の繰り返しを省略 (経過 ${round((Date.now() - T0) / 1000, 0)}s)`); res.metrics.wallSec = round((Date.now() - T0) / 1000, 0); return finish(res); }
+  // ---- 4. 入退場の繰り返し (試験場 → 区間 → もう一度 → 記録ボード → 再生 → 終了 → ボードを閉じる → MR へ) × 5 で資源が増えないか
+  await withPage(ctx, res, openApp, async ({ page }) => {
+    const hasSec = await page.evaluate(() => typeof window.__drone.exSecCycle === 'function');
+    if (!hasSec) partSkip('4: 区間練習 (exSecCycle) が無い版: 区間の切替ともう一度の区間を省く');
+    await startViaUi(page, 'mr');
+    await waitReady(page, 0);
+    await qaFixedClock(page, 50);
+    let S1 = null, S5 = null, rpN = 0;
+    for (let k = 1; k <= 5; k++) {
+      if (!(await page.evaluate(() => window.__drone.vrRequestWorld(2)))) throw new Error(`4: ${k} 回目: vrRequestWorld(2) が拒否された`);
+      await waitReady(page, 2).catch((e) => { throw new Error(`4: ${k} 回目: 試験場に入れない: ${firstLine(e)}`); });
+      await page.evaluate((n) => { const d = window.__drone; if (d.sim.mode !== 1) d.exDemoStop(); d.exSetItem(n); }, EX_P);
+      if (k === 1) { const r = await exDemoRun(page); await page.evaluate(() => window.__drone.exDemoStop()); res.notes.push(`4: 再生用の 1P お手本 res=${r.res} sim ${round(r.simDur, 1)}s`); }
+      if (hasSec) {
+        await page.evaluate(() => window.__drone.exSecCycle()); await waitFrames(page, 5);
+        await page.evaluate(() => window.__drone.exRestartHold()); await waitFrames(page, 5);
+        await page.evaluate((n) => { const d = window.__drone; if (d.sim.mode !== 1) d.exDemoStop(); d.exRestartHold(); d.exSetItem(n); }, EX_P);   // 区間練習から全体へ (着陸・停止)
+      }
+      await page.evaluate(() => window.__drone.rbOpen()); await waitFrames(page, 20);
+      const ok = await page.evaluate(() => { const d = window.__drone; return d.rpCanEnter() ? d.rpStart(d.rpPickLatest() || d.rec.lastDemo) : false; });
+      if (ok) {
+        const on = await page.waitForFunction(() => window.__drone.rp.on && !window.__drone.rp.pending, null, { polling: 50, timeout: 30000 }).then(() => true, () => false);
+        if (on) { rpN++; await waitFrames(page, 15); }
+        await page.evaluate(() => { const d = window.__drone; if (d.rp.on) d.rpExit(); else if (d.rp.pending && d.rpCancel) d.rpCancel(); });
+      } else res.notes.push(`4: ${k} 回目: 再生を始められない (rpCanEnter=${await page.evaluate(() => window.__drone.rpCanEnter())})`);
+      await waitFrames(page, 3);
+      await page.evaluate(() => { const d = window.__drone; if (!d.rb.open) d.rbOpen(); }); await waitFrames(page, 10);
+      await page.evaluate(() => window.__drone.rbClose()); await waitFrames(page, 3);
+      if (!(await page.evaluate(() => window.__drone.vrRequestWorld(0)))) throw new Error(`4: ${k} 回目: vrRequestWorld(0) が拒否された`);
+      await waitReady(page, 0).catch((e) => { throw new Error(`4: ${k} 回目: MR に戻れない: ${firstLine(e)}`); });
+      await waitFrames(page, 10);
+      if (k === 1) S1 = await snapshot(page);
+      if (k === 5) S5 = await snapshot(page);
+      if (Date.now() - T0 > 210000 && k < 5) { res.notes.push(`⚠ 4: 時間の上限が近いので ${k} 回で打ち切り`); S5 = await snapshot(page); break; }
+    }
+    putSnap(res, 'r4c1', S1); putSnap(res, 'r4c5', S5);
+    res.notes.push(`4: 1 回目の後 ${snapLine(S1)}`);
+    res.notes.push(`4: 最後の後 ${snapLine(S5)} / 再生できた回数 ${rpN}`);
+    const dg = S5.geo - S1.geo, dt = S5.tex - S1.tex, dh = S5.heapMB - S1.heapMB;
+    Object.assign(res.metrics, { r4GeoDelta: dg, r4TexDelta: dt, r4HeapDeltaMB: round(dh, 2), r4Replays: rpN });
+    if (dg > 5 || dt > 5) res.failures.push(`4: 入退場の繰り返しで three の資源が増える: geometries ${S1.geo} → ${S5.geo} (+${dg}) / textures ${S1.tex} → ${S5.tex} (+${dt})`);
+    if (dh > 6) res.failures.push(`4: 入退場の繰り返しで GC 後の JS ヒープが ${S1.heapMB} → ${S5.heapMB} MB (+${dh.toFixed(2)} MB)`);
+    if (!rpN) res.failures.push('4: 一度も再生できなかった (再生の資源を確かめられない)');
+    const e = await page.evaluate(() => ({ n: window.__drone.rec.err, last: window.__drone.rec.errLast }));
+    if (e.n) res.failures.push(`4: 記録の処理で例外 (rec.err ${e.n}): ${e.last}`);
+  });
+  res.metrics.wallSec = round((Date.now() - T0) / 1000, 0);
+  return finish(res);
+}
+
 export const SCENARIOS = {
   boot,
   'mode:mr': modeScenario('mr'),
@@ -2227,4 +2562,5 @@ export const SCENARIOS = {
   recio,
   pace,
   section,
+  robust,
 };
